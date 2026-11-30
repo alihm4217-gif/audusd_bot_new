@@ -40,18 +40,17 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
         current_close = df['Close'].iloc[-1]
         digits = 2 if "XAU" in symbol else 5
 
-        # 1. فیلتر روند کلان (Al Brooks / Soros Style - EMA 50 & 200)
+        # 1. روند کلان (EMA 50 & 200)
         df['ema50'] = df['Close'].ewm(span=50, adjust=False).mean()
         df['ema200'] = df['Close'].ewm(span=200, adjust=False).mean()
-        
         macro_trend = "BULLISH" if df['ema50'].iloc[-1] > df['ema200'].iloc[-1] else "BEARISH"
         
-        # 2. محاسبه نوسان (ATR) برای مدیریت ریسک سوروسی
+        # 2. محاسبه نوسان (ATR)
         df['TR'] = np.maximum(df['High'] - df['Low'], np.maximum(abs(df['High'] - df['Close'].shift()), abs(df['Low'] - df['Close'].shift())))
         df['ATR'] = df['TR'].rolling(window=14).mean()
         atr = df['ATR'].iloc[-1]
 
-        # 3. ساختار بازار و نقدینگی (ICT)
+        # 3. ساختار بازار (BOS/CHoCH)
         recent_high = df['High'].tail(30).max()
         recent_low = df['Low'].tail(30).min()
         
@@ -65,46 +64,54 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
                 structure = "SWEEP HIGH (شکار نقدینگی)"
                 is_sweep = True
             else:
-                structure = "BOS BULLISH (شکست ساختار)"
+                structure = "BOS BULLISH"
                 bos_choch = {"type": "BOS", "level": recent_high, "color": "#00E676"}
         elif last_candle['Low'] < recent_low:
             if last_candle['Close'] > recent_low:
                 structure = "SWEEP LOW (شکار نقدینگی)"
                 is_sweep = True
             else:
-                structure = "BOS BEARISH (شکست ساختار)"
+                structure = "BOS BEARISH"
                 bos_choch = {"type": "CHoCH", "level": recent_low, "color": "#FF5252"}
 
-        # 4. پریمیوم/دیسکانت (ICT)
+        # 4. پریمیوم/دیسکانت
         high_range = df['High'].tail(60).max()
         low_range = df['Low'].tail(60).min()
         equilibrium = (high_range + low_range) / 2
-        pd_status = "PREMIUM (گران)" if current_close > equilibrium else "DISCOUNT (ارزان)"
+        pd_status = "PREMIUM" if current_close > equilibrium else "DISCOUNT"
 
-        # 5. اردربلاک (OB) و الگوی کندلی (Al Brooks)
+        # 5. پیدا کردن OB معتبر و تست‌نشده (تا ۱۰۰ کندل عقب‌تر)
         ob_zone, ob_idx, ob_type = None, None, None
-        is_brooks_reversal = False
         
-        # کندل انفجاری سوروس: بدنه کندل باید بزرگ‌تر از 1.5 برابر ATR باشه
+        # جستجو از 80 کندل قبل تا 10 کندل قبل
+        for i in range(len(df)-80, len(df)-10):
+            # OB صعودی: کندل نزولی قبل از یک حرکت صعودی قوی
+            if df['Close'].iloc[i] < df['Open'].iloc[i] and df['Close'].iloc[i+1] > df['High'].iloc[i]:
+                # چک کردن اینکه آیا قیمت بعد از تشکیل OB بهش برخورد کرده یا نه (تست‌نشده باشه)
+                future_lows = df['Low'].iloc[i+2:].min()
+                if future_lows > df['High'].iloc[i]:
+                    ob_zone, ob_idx, ob_type = (df['Low'].iloc[i], df['High'].iloc[i]), i, "BULLISH"
+                    break # اولین OB معتبر رو بگیر
+            
+            # OB نزولی: کندل صعودی قبل از یک حرکت نزولی قوی
+            if df['Close'].iloc[i] > df['Open'].iloc[i] and df['Close'].iloc[i+1] < df['Low'].iloc[i]:
+                future_highs = df['High'].iloc[i+2:].max()
+                if future_highs < df['Low'].iloc[i]:
+                    ob_zone, ob_idx, ob_type = (df['Low'].iloc[i], df['High'].iloc[i]), i, "BEARISH"
+                    break
+
+        # 6. الگوی کندلی و مومنتوم
         body_size = abs(last_candle['Close'] - last_candle['Open'])
         is_momentum_ignition = body_size > (atr * 1.5)
-
-        for i in range(len(df)-30, len(df)-2):
-            # OB صعودی
-            if df['Close'].iloc[i] < df['Open'].iloc[i] and df['Close'].iloc[i+1] > df['High'].iloc[i]:
-                ob_zone, ob_idx, ob_type = (df['Low'].iloc[i], df['High'].iloc[i]), i, "BULLISH"
-            # OB نزولی
-            if df['Close'].iloc[i] > df['Open'].iloc[i] and df['Close'].iloc[i+1] < df['Low'].iloc[i]:
-                ob_zone, ob_idx, ob_type = (df['Low'].iloc[i], df['High'].iloc[i]), i, "BEARISH"
-
-        # الگوی آل بروکس: پوشش کامل (Engulfing) در جهت روند کلان
+        
         prev_candle = df.iloc[-2]
+        is_brooks_reversal = False
         if macro_trend == "BULLISH" and last_candle['Close'] > last_candle['Open'] and last_candle['Close'] > prev_candle['High']:
             is_brooks_reversal = True
         elif macro_trend == "BEARISH" and last_candle['Close'] < last_candle['Open'] and last_candle['Close'] < prev_candle['Low']:
             is_brooks_reversal = True
 
-        # 6. سیستم امتیازدهی نهایی (Confluence Score)
+        # 7. سیستم امتیازدهی
         score = 0
         reasons = []
         
@@ -114,12 +121,11 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
         if is_momentum_ignition: score += 2; reasons.append("Momentum Ignition (سوروس)")
         if is_brooks_reversal: score += 1; reasons.append("Price Action (آل بروکس)")
         
-        # هم‌سویی با روند کلان
         if (macro_trend == "BULLISH" and "DISCOUNT" in pd_status) or (macro_trend == "BEARISH" and "PREMIUM" in pd_status):
             score += 2
             reasons.append("هم‌سویی با روند کلان و ناحیه قیمتی")
 
-        # 7. تولید سیگنال و مدیریت ریسک سوروسی (ریسک به ریوارد 1:3)
+        # 8. تولید سیگنال
         signal = "WAIT (صبر کنید)"
         entry_price, sl_price, tp_price = None, None, None
 
@@ -127,9 +133,8 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
             if macro_trend == "BULLISH":
                 signal = "BUY (خرید افسانه‌ای 🚀)"
                 entry_price = current_close
-                # حد ضرر پویا بر اساس ATR (مدیریت ریسک سوروس)
                 sl_price = entry_price - (atr * 1.5)
-                tp_price = entry_price + (atr * 4.5) # نسبت 1:3
+                tp_price = entry_price + (atr * 4.5)
             else:
                 signal = "SELL (فروش افسانه‌ای 🔻)"
                 entry_price = current_close
@@ -137,28 +142,26 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
                 tp_price = entry_price - (atr * 4.5)
         elif score >= 5:
             signal = "WEAK SIGNAL (سیگنال ضعیف - با احتیاط)"
-            reasons.append("امتیاز کافی برای ورود پرقدرت نیست")
         else:
             reasons.append("شرایط بازار مبهم است")
 
-        # 8. فیلتر زمان (Killzones)
+        # 9. فیلتر زمان
         now_utc = datetime.utcnow().time()
         is_london = time(7, 0) <= now_utc <= time(10, 0)
         is_ny = time(13, 30) <= now_utc <= time(16, 0)
-        session_status = "🔥 Killzone فعال (زمان طلایی)" if (is_london or is_ny) else "⚠️ خارج از Killzone"
+        session_status = "🔥 Killzone فعال" if (is_london or is_ny) else "⚠️ خارج از Killzone"
 
         tf_map = {"1m": "1 Min", "5m": "5 Min", "15m": "15 Min", "30m": "30 Min", "1h": "1 Hour"}
         sym_display = symbol[:3] + "/" + symbol[3:] if len(symbol) == 6 else symbol
 
-        # ساخت متن نهایی
         msg = f"👑 **تحلیل افسانه‌ای {sym_display} | {tf_map.get(interval, interval)}**\n"
         msg += f"━━━━━━━━━━━━━━━━━━━━━━\n"
         msg += f"💵 قیمت: `{current_close:.{digits}f}`\n"
-        msg += f"📈 روند کلان (Macro): {macro_trend}\n"
+        msg += f"📈 روند کلان: {macro_trend}\n"
         msg += f"🔹 ساختار: {structure}\n"
         msg += f"⚖️ ناحیه: {pd_status}\n"
         msg += f"⏰ زمان: {session_status}\n\n"
-        msg += f"🧠 **امتیاز ستاپ (God-Tier):** `{score} / 10`\n"
+        msg += f"🧠 **امتیاز ستاپ:** `{score} / 10`\n"
         msg += f"📋 **دلایل ورود:**\n"
         for r in reasons:
             msg += f"  ✅ {r}\n"
@@ -167,63 +170,97 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
         msg += f"🚦 **سیگنال:** {signal}\n"
         if entry_price:
             msg += f"📍 Entry: `{entry_price:.{digits}f}`\n"
-            msg += f"🛑 SL (مبتنی بر ATR): `{sl_price:.{digits}f}`\n"
+            msg += f"🛑 SL (ATR): `{sl_price:.{digits}f}`\n"
             msg += f"🎯 TP: `{tp_price:.{digits}f}`\n"
-            msg += f"📊 R:R = `1 : 3.0` (استاندارد سوروس)"
+            msg += f"📊 R:R = `1 : 3.0`"
         else:
-            msg += f"💡 منتظر بمانید تا امتیاز ستاپ به بالای ۷ برسد."
+            msg += f"💡 منتظر بمانید تا امتیاز به بالای ۷ برسد."
 
         return df, {
             "msg": msg, "ob_zone": ob_zone, "ob_idx": ob_idx, 
             "bos_choch": bos_choch, "entry": entry_price, "sl": sl_price, "tp": tp_price, 
             "tf": tf_map.get(interval, interval), "symbol": symbol, "digits": digits, "eq": equilibrium,
-            "ema50": df['ema50'].tail(70).values, "ema200": df['ema200'].tail(70).values
+            "ema50": df['ema50'].tail(90).values, "ema200": df['ema200'].tail(90).values
         }, None
     except Exception as e:
         return None, None, f"❌ خطا: {str(e)}"
 
 # ==========================================
-# رسم چارت (با EMA و سطوح)
+# رسم چارت (با تحلیل کامل و واضح روی چارت)
 # ==========================================
 def generate_chart(df, signal_data):
     try:
         mc = mpf.make_marketcolors(up='white', down='#2962FF', edge='#2962FF', wick='#2962FF')
-        s = mpf.make_mpf_style(marketcolors=mc, gridstyle='-', y_on_right=True, facecolor='white', edgecolor='white', figcolor='white', gridcolor='#F0F0F0', rc={'axes.labelcolor': 'black', 'xtick.color': 'black', 'ytick.color': 'black'})
+        s = mpf.make_mpf_style(marketcolors=mc, gridstyle='-', y_on_right=True, facecolor='white', edgecolor='white', figcolor='white', gridcolor='#F0F0F0', rc={'axes.labelcolor': 'black', 'xtick.color': 'black', 'ytick.color': 'black', 'font.size': 11})
         
-        plot_data = df.tail(70).copy() 
+        # 90 کندل آخر برای نمایش
+        plot_data = df.tail(90).copy() 
         
-        # اضافه کردن EMA به چارت (برای اینکه ببینی چرا ربات میگه روند صعودی/نزولیه)
         apds = [
             mpf.make_addplot(signal_data['ema50'], color='#FF9800', width=1.5, label='EMA 50'),
             mpf.make_addplot(signal_data['ema200'], color='#E91E63', width=1.5, label='EMA 200')
         ]
         
-        fig, axes = mpf.plot(plot_data, type='candle', style=s, volume=False, addplot=apds, returnfig=True, figsize=(10, 6), scale_padding={'left': 0.5, 'right': 1.5, 'top': 1, 'bottom': 1}, xrotation=0)
+        fig, axes = mpf.plot(plot_data, type='candle', style=s, volume=False, addplot=apds, returnfig=True, figsize=(12, 7), scale_padding={'left': 0.5, 'right': 1.5, 'top': 1, 'bottom': 1}, xrotation=0)
         ax = axes[0]
         ax.set_xticklabels([])
-        offset, end_x = len(df) - 70, 69
+        
+        offset = len(df) - 90
+        end_x = 89
 
+        # کشیدن باکس OB (وسیع و واضح)
         if signal_data['ob_zone'] and signal_data['ob_idx'] is not None:
             start_x = signal_data['ob_idx'] - offset
             if start_x >= 0:
                 y_bot, y_top = signal_data['ob_zone']
-                ax.add_patch(patches.Rectangle((start_x, y_bot), end_x - start_x, y_top - y_bot, linewidth=1, edgecolor='#666', facecolor='#D3D3D3', alpha=0.4, zorder=1))
-                ax.text(start_x + (end_x-start_x)/2, (y_top+y_bot)/2, 'OB', fontsize=14, fontweight='bold', color='#555', ha='center', va='center', zorder=3)
+                # رسم مستطیل رنگی
+                ax.add_patch(patches.Rectangle((start_x, y_bot), end_x - start_x, y_top - y_bot, linewidth=2, edgecolor='#2962FF', facecolor='#2962FF', alpha=0.2, zorder=1))
+                # خط چین وسط
+                ax.hlines((y_top+y_bot)/2, start_x, end_x, colors='#2962FF', linestyles='dashed', linewidth=1.5, zorder=2)
+                # نوشتن متن واضح روی باکس
+                ax.text(start_x + (end_x-start_x)/2, (y_top+y_bot)/2, f'OB ({signal_data["ob_type"]})', 
+                        fontsize=12, fontweight='bold', color='white', 
+                        bbox=dict(facecolor='#2962FF', alpha=0.8, edgecolor='none', boxstyle='round,pad=0.3'),
+                        ha='center', va='center', zorder=3)
 
+        # کشیدن خط BOS/CHoCH
         if signal_data['bos_choch']:
             bc = signal_data['bos_choch']
-            ax.axhline(y=bc['level'], color=bc['color'], linestyle='solid', linewidth=1.5, zorder=2)
-            ax.text(end_x, bc['level'], bc['type'], fontsize=12, fontweight='bold', color=bc['color'], ha='right', va='bottom', zorder=3)
+            ax.axhline(y=bc['level'], color=bc['color'], linestyle='solid', linewidth=2, zorder=2)
+            ax.text(end_x, bc['level'], f' {bc["type"]} ', fontsize=12, fontweight='bold', color='white', 
+                    bbox=dict(facecolor=bc['color'], alpha=0.8, edgecolor='none', boxstyle='round,pad=0.2'),
+                    ha='right', va='bottom', zorder=3)
 
+        # خط تعادل (EQ)
         if signal_data.get('eq'):
-            ax.axhline(y=signal_data['eq'], color='#9E9E9E', linestyle='-.', linewidth=1, zorder=2)
-            ax.text(0, signal_data['eq'], 'EQ (50%)', fontsize=10, color='#9E9E9E', ha='left', va='bottom')
+            ax.axhline(y=signal_data['eq'], color='#9E9E9E', linestyle='-.', linewidth=1.5, zorder=2)
+            ax.text(0, signal_data['eq'], ' EQ (50%) ', fontsize=10, fontweight='bold', color='#9E9E9E', 
+                    bbox=dict(facecolor='white', alpha=0.7, edgecolor='none'),
+                    ha='left', va='bottom')
 
-        if signal_data['entry']: ax.axhline(y=signal_data['entry'], color='#FF9800', linestyle='--', linewidth=1.5)
-        if signal_data['sl']: ax.axhline(y=signal_data['sl'], color='#F44336', linestyle='--', linewidth=1.5)
-        if signal_data['tp']: ax.axhline(y=signal_data['tp'], color='#4CAF50', linestyle='--', linewidth=1.5)
+        # خطوط Entry, SL, TP با لیبل واضح
+        if signal_data['entry']:
+            ax.axhline(y=signal_data['entry'], color='#FF9800', linestyle='--', linewidth=2, zorder=2)
+            ax.text(end_x, signal_data['entry'], f' ENTRY: {signal_data["entry"]:.{signal_data["digits"]}f} ', 
+                    fontsize=11, fontweight='bold', color='white', 
+                    bbox=dict(facecolor='#FF9800', alpha=0.9, edgecolor='none', boxstyle='round,pad=0.2'),
+                    ha='right', va='bottom', zorder=3)
+            
+        if signal_data['sl']:
+            ax.axhline(y=signal_data['sl'], color='#F44336', linestyle='--', linewidth=2, zorder=2)
+            ax.text(end_x, signal_data['sl'], f' STOP LOSS: {signal_data["sl"]:.{signal_data["digits"]}f} ', 
+                    fontsize=11, fontweight='bold', color='white', 
+                    bbox=dict(facecolor='#F44336', alpha=0.9, edgecolor='none', boxstyle='round,pad=0.2'),
+                    ha='right', va='bottom', zorder=3)
+            
+        if signal_data['tp']:
+            ax.axhline(y=signal_data['tp'], color='#4CAF50', linestyle='--', linewidth=2, zorder=2)
+            ax.text(end_x, signal_data['tp'], f' TAKE PROFIT: {signal_data["tp"]:.{signal_data["digits"]}f} ', 
+                    fontsize=11, fontweight='bold', color='white', 
+                    bbox=dict(facecolor='#4CAF50', alpha=0.9, edgecolor='none', boxstyle='round,pad=0.2'),
+                    ha='right', va='bottom', zorder=3)
 
-        ax.legend(loc='upper left', facecolor='white', edgecolor='black', labelcolor='black')
+        ax.legend(loc='upper left', facecolor='white', edgecolor='black', labelcolor='black', framealpha=0.9)
 
         buf = io.BytesIO()
         plt.savefig(buf, dpi=200, bbox_inches='tight', facecolor=fig.get_facecolor())
@@ -231,7 +268,7 @@ def generate_chart(df, signal_data):
         plt.close(fig)
         return buf
     except Exception as e:
-        print(e)
+        print(f"Chart Error: {e}")
         return None
 
 # ==========================================
@@ -244,7 +281,7 @@ def get_persistent_keyboard():
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "👑 **به ترمینال افسانه‌ای تحلیل ICT خوش آمدید**\n\n"
-        "اینجا ترکیبی از استراتژی‌های **ICT**، **Al Brooks** و **George Soros** برای شکار پول هوشمند (Smart Money) استفاده میشه. 📉📈\n"
+        "اینجا ترکیبی از استراتژی‌های **ICT**، **Al Brooks** و **George Soros** برای شکار پول هوشمند استفاده میشه. 📉📈\n"
         "ربات فقط زمانی سیگنال میده که همه شواهد و امتیازها به نفع شما باشه.\n\n"
         "برای شروع، گزینه مورد نظر خود را انتخاب کنید:"
     )
