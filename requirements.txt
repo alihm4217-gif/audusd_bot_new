@@ -3,3 +3,4 @@ python-telegram-bot
 pandas
 mplfinance
 six
+numpy
