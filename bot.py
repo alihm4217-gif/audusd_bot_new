@@ -13,7 +13,7 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 bq = Biquote()
 
 # ==========================================
-# بخش ۱: منطق تحلیل و رسم چارت (همون کدهای قبلی)
+# بخش ۱: منطق تحلیل (بدون تغییر)
 # ==========================================
 def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
     try:
@@ -76,8 +76,11 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
             if df['Close'].iloc[i] > df['Open'].iloc[i] and df['Close'].iloc[i+1] < df['Low'].iloc[i]:
                 ob_zone, ob_idx, ob_type = (df['Low'].iloc[i], df['High'].iloc[i]), i, "Bearish"
 
-        fvg_text = f"FVG {fvg_type} در `{fvg_zone[0]:.5f}` - `{fvg_zone[1]:.5f}`" if fvg_zone else "FVG یافت نشد"
-        ob_text = f"OB {ob_type} در `{ob_zone[0]:.5f}` - `{ob_zone[1]:.5f}`" if ob_zone else "OB یافت نشد"
+        # تنظیم دقت اعشار برای طلا (2 رقم) و بقیه (5 رقم)
+        digits = 2 if "XAU" in symbol else 5
+        
+        fvg_text = f"FVG {fvg_type} در `{fvg_zone[0]:.{digits}f}` - `{fvg_zone[1]:.{digits}f}`" if fvg_zone else "FVG یافت نشد"
+        ob_text = f"OB {ob_type} در `{ob_zone[0]:.{digits}f}` - `{ob_zone[1]:.{digits}f}`" if ob_zone else "OB یافت نشد"
 
         signal, entry_price, sl_price, tp_price = "WAIT (منتظر بمانید)", None, None, None
         if "BOS صعودی" in structure and "BULLISH" in trend:
@@ -93,18 +96,21 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
 
         tf_map = {"1m": "1 Min", "5m": "5 Min", "15m": "15 Min", "30m": "30 Min", "1h": "1 Hour"}
         
-        msg = f"🏛 **تحلیل {symbol} | {tf_map.get(interval, interval)}**\n"
+        # نام نمایشی جفت ارز
+        sym_display = symbol[:3] + "/" + symbol[3:] if len(symbol) == 6 else symbol
+
+        msg = f"🏛 **تحلیل {sym_display} | {tf_map.get(interval, interval)}**\n"
         msg += f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        msg += f"💵 قیمت: `{current_close:.5f}`\n"
+        msg += f"💵 قیمت: `{current_close:.{digits}f}`\n"
         msg += f"📈 روند: {trend}\n🔹 ساختار: {structure}\n💧 نقدینگی: {liquidity_sweep}\n\n"
         msg += f"🎯 **نواحی کلیدی:**\n🔸 {fvg_text}\n🔹 {ob_text}\n"
         msg += f"━━━━━━━━━━━━━━━━━━━━━━\n"
         msg += f"🚦 **سیگنال:** {signal}\n"
         if entry_price:
-            msg += f"📍 Entry: `{entry_price:.5f}`\n🛑 SL: `{sl_price:.5f}`\n🎯 TP: `{tp_price:.5f}`\n"
+            msg += f"📍 Entry: `{entry_price:.{digits}f}`\n🛑 SL: `{sl_price:.{digits}f}`\n🎯 TP: `{tp_price:.{digits}f}`\n"
             msg += f"📊 R:R = `1 : {abs(tp_price - entry_price) / abs(sl_price - entry_price):.1f}`"
 
-        return df, {"msg": msg, "ob_zone": ob_zone, "fvg_zone": fvg_zone, "ob_idx": ob_idx, "fvg_idx": fvg_idx, "entry": entry_price, "sl": sl_price, "tp": tp_price, "tf": tf_map.get(interval, interval)}, None
+        return df, {"msg": msg, "ob_zone": ob_zone, "fvg_zone": fvg_zone, "ob_idx": ob_idx, "fvg_idx": fvg_idx, "entry": entry_price, "sl": sl_price, "tp": tp_price, "tf": tf_map.get(interval, interval), "digits": digits}, None
     except Exception as e:
         return None, None, f"❌ خطا: {str(e)}"
 
@@ -149,23 +155,36 @@ def generate_chart(df, signal_data):
         return None
 
 # ==========================================
-# بخش ۲: ویژگی‌های خودِ ربات تلگرام (منوها و دکمه‌ها)
+# بخش ۲: منوها و دکمه‌ها (کاملا شیشه‌ای)
 # ==========================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # منوی اصلی ربات
+    # منوی اصلی با دکمه‌های شیشه‌ای
     keyboard = [
         [InlineKeyboardButton("📊 شروع تحلیل (Analyze)", callback_data="menu_analyze")],
-        [InlineKeyboardButton("⚙️ تنظیمات", callback_data="menu_settings"), InlineKeyboardButton("📚 راهنما", callback_data="menu_help")],
-        [InlineKeyboardButton("ℹ️ درباره ربات", callback_data="menu_about")]
+        [InlineKeyboardButton("⚙️ تنظیمات", callback_data="menu_settings"), InlineKeyboardButton("📚 راهنما", callback_data="menu_help")]
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
-    text = "👋 **به ربات تحلیل حرفه‌ای ICT خوش آمدید!**\n\nمن می‌توانم ساختار بازار، نواحی پول هوشمند (OB, FVG) و سیگنال‌های دقیق را به شما بدهم.\nلطفاً از منوی زیر انتخاب کنید:"
+    text = "👋 **به ربات تحلیل حرفه‌ای ICT خوش آمدید!**\n\nلطفاً از منوی زیر انتخاب کنید:"
     
     if update.message:
         await update.message.reply_text(text, reply_markup=reply_markup, parse_mode='Markdown')
     else:
         await update.callback_query.message.edit_text(text, reply_markup=reply_markup, parse_mode='Markdown')
+
+async def show_analyze_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # منوی انتخاب جفت ارزها (AUD, XAU, EUR, GBP)
+    keyboard = [
+        [InlineKeyboardButton("AUD/USD 🇦🇺", callback_data="sym_AUDUSD"), InlineKeyboardButton("XAU/USD (طلا) 🥇", callback_data="sym_XAUUSD")],
+        [InlineKeyboardButton("EUR/USD 🇪🇺", callback_data="sym_EURUSD"), InlineKeyboardButton("GBP/USD 🇬🇧", callback_data="sym_GBPUSD")],
+        [InlineKeyboardButton("🔙 بازگشت به منوی اصلی", callback_data="menu_main")]
+    ]
+    text = "💎 **لطفاً جفت‌ارز مورد نظر خود را انتخاب کنید:**"
+    
+    if isinstance(update, Update) and update.message:
+        await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
+    else:
+        await update.callback_query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
 
 async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -173,18 +192,11 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data
 
     if data == "menu_analyze":
-        # لیست جفت ارزها
-        keyboard = [
-            [InlineKeyboardButton("AUD/USD 🇦🇺", callback_data="sym_AUDUSD"), InlineKeyboardButton("XAU/USD (طلا) 🥇", callback_data="sym_XAUUSD")],
-            [InlineKeyboardButton("EUR/USD 🇪🇺", callback_data="sym_EURUSD"), InlineKeyboardButton("BTC/USD ₿", callback_data="sym_BTCUSD")],
-            [InlineKeyboardButton("🔙 بازگشت به منو", callback_data="menu_main")]
-        ]
-        await query.message.edit_text("💎 **لطفاً جفت‌ارز مورد نظر خود را انتخاب کنید:**", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
+        await show_analyze_menu(update, context)
 
     elif data == "menu_settings":
         keyboard = [
             [InlineKeyboardButton("🔔 هشدار خودکار (بزودی)", callback_data="ignore")],
-            [InlineKeyboardButton("🌐 زبان (فارسی/انگلیسی)", callback_data="ignore")],
             [InlineKeyboardButton("🔙 بازگشت به منو", callback_data="menu_main")]
         ]
         await query.message.edit_text("⚙️ **تنظیمات ربات:**\nدر نسخه‌های بعدی می‌توانید هشدار خودکار دریافت کنید.", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
@@ -200,15 +212,10 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await query.message.edit_text(help_text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
 
-    elif data == "menu_about":
-        keyboard = [[InlineKeyboardButton("🔙 بازگشت به منو", callback_data="menu_main")]]
-        await query.message.edit_text("🤖 **ربات تحلیل ICT & SMC**\nنسخه 2.0\nطراحی شده برای تریدرهای حرفه‌ای.", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
-
     elif data == "menu_main":
         await start(update, context)
 
     elif data.startswith("sym_"):
-        # کاربر جفت ارز رو انتخاب کرده، حالا تایم فریم رو نشون بده
         symbol = data.replace("sym_", "")
         context.user_data['symbol'] = symbol
         keyboard = [
@@ -219,46 +226,40 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.edit_text(f"⏱ **تایم‌فریم مورد نظر برای {symbol} را انتخاب کنید:**", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
 
     elif data.startswith("tf_"):
-        # کاربر تایم فریم رو انتخاب کرده، حالا تحلیل رو اجرا کن
         tf = data.replace("tf_", "")
         symbol = context.user_data.get('symbol', 'AUDUSD')
-        
-        await query.message.edit_text(f"⏳ در حال اسکن {symbol} در تایم‌فریم {tf}... لطفاً صبر کنید.")
-        
+        await query.message.edit_text(f"⏳ در حال اسکن {symbol} در تایم‌فریم {tf}...")
         df, signal_data, error = analyze_ict_pro(symbol=symbol, interval=tf)
         
         if error:
-            keyboard = [[InlineKeyboardButton("🔙 بازگشت", callback_data="menu_analyze")]]
-            await query.message.edit_text(error, reply_markup=InlineKeyboardMarkup(keyboard))
+            await query.message.edit_text(error)
             return
 
-        # ارسال متن تحلیل
         await query.message.reply_text(signal_data['msg'], parse_mode='Markdown')
-        
-        # ارسال چارت
         chart_buf = generate_chart(df, signal_data)
         if chart_buf:
             await query.message.reply_photo(photo=chart_buf, caption=f"📈 **{symbol} - {signal_data['tf']}**")
-        
-        # پیام پایانی با دکمه منو
-        keyboard = [[InlineKeyboardButton("🔙 بازگشت به منوی اصلی", callback_data="menu_main")]]
-        await query.message.reply_text("✅ تحلیل به پایان رسید. آیا کار دیگری لازم دارید؟", reply_markup=InlineKeyboardMarkup(keyboard))
         await query.delete_message()
 
     elif data == "ignore":
         pass
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.lower()
+    if "سیگنال" in text or "signal" in text or "تحلیل" in text:
+        await show_analyze_menu(update, context)
 
 def main():
     if not TELEGRAM_BOT_TOKEN:
         return
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     
-    # هندلرهای اصلی
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CallbackQueryHandler(menu_handler))
+    app.add_handler(CommandHandler("analyze", show_analyze_menu)) # این خط برای دستور /analyze که BotFather تنظیم کردیم
+    app.add_handler(CommandHandler("help", lambda u, c: menu_handler(u, c))) # برای دستور help
     
-    # این هندلر اجازه میده کاربر با تایپ کلمه "سیگنال" هم منو بیاد
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, lambda u, c: start(u, c)))
+    app.add_handler(CallbackQueryHandler(menu_handler))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     
     print("✅ Bot App is running...")
     app.run_polling()
