@@ -40,17 +40,17 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
         current_close = df['Close'].iloc[-1]
         digits = 2 if "XAU" in symbol else 5
 
-        # 1. روند کلان (EMA 50 & 200)
+        # 1. روند کلان
         df['ema50'] = df['Close'].ewm(span=50, adjust=False).mean()
         df['ema200'] = df['Close'].ewm(span=200, adjust=False).mean()
         macro_trend = "BULLISH" if df['ema50'].iloc[-1] > df['ema200'].iloc[-1] else "BEARISH"
         
-        # 2. محاسبه نوسان (ATR)
+        # 2. نوسان (ATR)
         df['TR'] = np.maximum(df['High'] - df['Low'], np.maximum(abs(df['High'] - df['Close'].shift()), abs(df['Low'] - df['Close'].shift())))
         df['ATR'] = df['TR'].rolling(window=14).mean()
         atr = df['ATR'].iloc[-1]
 
-        # 3. ساختار بازار (BOS/CHoCH)
+        # 3. ساختار بازار
         recent_high = df['High'].tail(30).max()
         recent_low = df['Low'].tail(30).min()
         
@@ -80,27 +80,23 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
         equilibrium = (high_range + low_range) / 2
         pd_status = "PREMIUM" if current_close > equilibrium else "DISCOUNT"
 
-        # 5. پیدا کردن OB معتبر و تست‌نشده (تا ۱۰۰ کندل عقب‌تر)
+        # 5. پیدا کردن OB معتبر (بدون تست شدن و در محدوده 80 کندل اخیر)
         ob_zone, ob_idx, ob_type = None, None, None
         
-        # جستجو از 80 کندل قبل تا 10 کندل قبل
         for i in range(len(df)-80, len(df)-10):
-            # OB صعودی: کندل نزولی قبل از یک حرکت صعودی قوی
             if df['Close'].iloc[i] < df['Open'].iloc[i] and df['Close'].iloc[i+1] > df['High'].iloc[i]:
-                # چک کردن اینکه آیا قیمت بعد از تشکیل OB بهش برخورد کرده یا نه (تست‌نشده باشه)
                 future_lows = df['Low'].iloc[i+2:].min()
-                if future_lows > df['High'].iloc[i]:
+                if future_lows > df['High'].iloc[i]: # تست نشده باشه
                     ob_zone, ob_idx, ob_type = (df['Low'].iloc[i], df['High'].iloc[i]), i, "BULLISH"
-                    break # اولین OB معتبر رو بگیر
+                    break
             
-            # OB نزولی: کندل صعودی قبل از یک حرکت نزولی قوی
             if df['Close'].iloc[i] > df['Open'].iloc[i] and df['Close'].iloc[i+1] < df['Low'].iloc[i]:
                 future_highs = df['High'].iloc[i+2:].max()
                 if future_highs < df['Low'].iloc[i]:
                     ob_zone, ob_idx, ob_type = (df['Low'].iloc[i], df['High'].iloc[i]), i, "BEARISH"
                     break
 
-        # 6. الگوی کندلی و مومنتوم
+        # 6. الگوها
         body_size = abs(last_candle['Close'] - last_candle['Open'])
         is_momentum_ignition = body_size > (atr * 1.5)
         
@@ -111,7 +107,7 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
         elif macro_trend == "BEARISH" and last_candle['Close'] < last_candle['Open'] and last_candle['Close'] < prev_candle['Low']:
             is_brooks_reversal = True
 
-        # 7. سیستم امتیازدهی
+        # 7. امتیازدهی
         score = 0
         reasons = []
         
@@ -125,7 +121,7 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
             score += 2
             reasons.append("هم‌سویی با روند کلان و ناحیه قیمتی")
 
-        # 8. تولید سیگنال
+        # 8. سیگنال
         signal = "WAIT (صبر کنید)"
         entry_price, sl_price, tp_price = None, None, None
 
@@ -145,7 +141,7 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
         else:
             reasons.append("شرایط بازار مبهم است")
 
-        # 9. فیلتر زمان
+        # 9. زمان
         now_utc = datetime.utcnow().time()
         is_london = time(7, 0) <= now_utc <= time(10, 0)
         is_ny = time(13, 30) <= now_utc <= time(16, 0)
@@ -176,8 +172,9 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
         else:
             msg += f"💡 منتظر بمانید تا امتیاز به بالای ۷ برسد."
 
+        # نکته مهم: متغیر ob_type به دیکشنری اضافه شد
         return df, {
-            "msg": msg, "ob_zone": ob_zone, "ob_idx": ob_idx, 
+            "msg": msg, "ob_zone": ob_zone, "ob_idx": ob_idx, "ob_type": ob_type,
             "bos_choch": bos_choch, "entry": entry_price, "sl": sl_price, "tp": tp_price, 
             "tf": tf_map.get(interval, interval), "symbol": symbol, "digits": digits, "eq": equilibrium,
             "ema50": df['ema50'].tail(90).values, "ema200": df['ema200'].tail(90).values
@@ -186,14 +183,13 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
         return None, None, f"❌ خطا: {str(e)}"
 
 # ==========================================
-# رسم چارت (با تحلیل کامل و واضح روی چارت)
+# رسم چارت (با ایمنی کامل)
 # ==========================================
 def generate_chart(df, signal_data):
     try:
         mc = mpf.make_marketcolors(up='white', down='#2962FF', edge='#2962FF', wick='#2962FF')
         s = mpf.make_mpf_style(marketcolors=mc, gridstyle='-', y_on_right=True, facecolor='white', edgecolor='white', figcolor='white', gridcolor='#F0F0F0', rc={'axes.labelcolor': 'black', 'xtick.color': 'black', 'ytick.color': 'black', 'font.size': 11})
         
-        # 90 کندل آخر برای نمایش
         plot_data = df.tail(90).copy() 
         
         apds = [
@@ -208,22 +204,19 @@ def generate_chart(df, signal_data):
         offset = len(df) - 90
         end_x = 89
 
-        # کشیدن باکس OB (وسیع و واضح)
         if signal_data['ob_zone'] and signal_data['ob_idx'] is not None:
             start_x = signal_data['ob_idx'] - offset
             if start_x >= 0:
                 y_bot, y_top = signal_data['ob_zone']
-                # رسم مستطیل رنگی
                 ax.add_patch(patches.Rectangle((start_x, y_bot), end_x - start_x, y_top - y_bot, linewidth=2, edgecolor='#2962FF', facecolor='#2962FF', alpha=0.2, zorder=1))
-                # خط چین وسط
                 ax.hlines((y_top+y_bot)/2, start_x, end_x, colors='#2962FF', linestyles='dashed', linewidth=1.5, zorder=2)
-                # نوشتن متن واضح روی باکس
-                ax.text(start_x + (end_x-start_x)/2, (y_top+y_bot)/2, f'OB ({signal_data["ob_type"]})', 
+                
+                ob_text = signal_data.get('ob_type', '')
+                ax.text(start_x + (end_x-start_x)/2, (y_top+y_bot)/2, f'OB ({ob_text})', 
                         fontsize=12, fontweight='bold', color='white', 
                         bbox=dict(facecolor='#2962FF', alpha=0.8, edgecolor='none', boxstyle='round,pad=0.3'),
                         ha='center', va='center', zorder=3)
 
-        # کشیدن خط BOS/CHoCH
         if signal_data['bos_choch']:
             bc = signal_data['bos_choch']
             ax.axhline(y=bc['level'], color=bc['color'], linestyle='solid', linewidth=2, zorder=2)
@@ -231,14 +224,12 @@ def generate_chart(df, signal_data):
                     bbox=dict(facecolor=bc['color'], alpha=0.8, edgecolor='none', boxstyle='round,pad=0.2'),
                     ha='right', va='bottom', zorder=3)
 
-        # خط تعادل (EQ)
         if signal_data.get('eq'):
             ax.axhline(y=signal_data['eq'], color='#9E9E9E', linestyle='-.', linewidth=1.5, zorder=2)
             ax.text(0, signal_data['eq'], ' EQ (50%) ', fontsize=10, fontweight='bold', color='#9E9E9E', 
                     bbox=dict(facecolor='white', alpha=0.7, edgecolor='none'),
                     ha='left', va='bottom')
 
-        # خطوط Entry, SL, TP با لیبل واضح
         if signal_data['entry']:
             ax.axhline(y=signal_data['entry'], color='#FF9800', linestyle='--', linewidth=2, zorder=2)
             ax.text(end_x, signal_data['entry'], f' ENTRY: {signal_data["entry"]:.{signal_data["digits"]}f} ', 
