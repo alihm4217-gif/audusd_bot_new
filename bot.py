@@ -45,9 +45,11 @@ def get_journal():
 # ==========================================
 # بخش ۲: موتور تحلیل (ICT + SMC + MTF)
 # ==========================================
+# ==========================================
+# موتور تحلیل (اصلاح شده با OB دقیق)
+# ==========================================
 def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
     try:
-        # گرفتن داده برای تایم‌فریم اصلی و تایم‌فریم بالاتر (MTF)
         raw = bq.ohlc(symbol, interval=interval, limit=300)
         if not raw or len(raw) < 100:
             return None, None, f"⚠️ داده کافی برای {symbol} دریافت نشد."
@@ -68,7 +70,7 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
         current_close = df['Close'].iloc[-1]
         digits = 2 if "XAU" in symbol else 5
 
-        # --- تحلیل تایم‌فریم بالاتر (MTF) برای جهت‌گیری ---
+        # --- تحلیل MTF ---
         htf_map = {"1m": "15m", "5m": "1h", "15m": "4h", "30m": "4h", "1h": "4h", "4h": "4h"}
         htf_interval = htf_map.get(interval, "1h")
         htf_trend = "UNKNOWN"
@@ -82,7 +84,7 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
                 ema200_htf = df_htf['close'].ewm(span=200, adjust=False).mean().iloc[-1]
                 htf_trend = "BULLISH" if ema50_htf > ema200_htf else "BEARISH"
 
-        # 1. روند کلان (EMA 50 & 200) تایم‌فریم اصلی
+        # 1. روند کلان
         df['ema50'] = df['Close'].ewm(span=50, adjust=False).mean()
         df['ema200'] = df['Close'].ewm(span=200, adjust=False).mean()
         macro_trend = "BULLISH" if df['ema50'].iloc[-1] > df['ema200'].iloc[-1] else "BEARISH"
@@ -92,7 +94,7 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
         df['ATR'] = df['TR'].rolling(window=14).mean()
         atr = df['ATR'].iloc[-1]
 
-        # 3. ساختار (BOS/CHoCH) و Sweep
+        # 3. ساختار
         recent_high = df['High'].tail(30).max()
         recent_low = df['Low'].tail(30).min()
         structure = "RANGING"
@@ -121,36 +123,50 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
         equilibrium = (high_range + low_range) / 2
         pd_status = "PREMIUM" if current_close > equilibrium else "DISCOUNT"
 
-        # 5. پیدا کردن OB و FVG
+        # ==========================================
+        # 5. الگوریتم پیشرفته پیدا کردن OB و FVG
+        # ==========================================
         ob_zone, ob_idx, ob_type = None, None, None
         fvg_zone, fvg_idx, fvg_type = None, None, None
 
-        for i in range(len(df)-80, len(df)-10):
-            # OB
-            if not ob_zone:
-                if df['Close'].iloc[i] < df['Open'].iloc[i] and df['Close'].iloc[i+1] > df['High'].iloc[i] and df['Low'].iloc[i+2:].min() > df['High'].iloc[i]:
-                    ob_zone, ob_idx, ob_type = (df['Low'].iloc[i], df['High'].iloc[i]), i, "BULLISH"
-                elif df['Close'].iloc[i] > df['Open'].iloc[i] and df['Close'].iloc[i+1] < df['Low'].iloc[i] and df['High'].iloc[i+2:].max() < df['Low'].iloc[i]:
-                    ob_zone, ob_idx, ob_type = (df['Low'].iloc[i], df['High'].iloc[i]), i, "BEARISH"
-            # FVG
-            if not fvg_zone:
-                if df['Low'].iloc[i+2] > df['High'].iloc[i]:
-                    fvg_zone, fvg_idx, fvg_type = (df['High'].iloc[i], df['Low'].iloc[i+2]), i, "BULLISH"
-                elif df['High'].iloc[i+2] < df['Low'].iloc[i]:
-                    fvg_zone, fvg_idx, fvg_type = (df['High'].iloc[i+2], df['Low'].iloc[i]), i, "BEARISH"
+        # جستجو از جدیدترین کندل‌ها به سمت عقب
+        for i in range(len(df)-2, len(df)-80, -1):
+            # پیدا کردن کندل نزولی انفجاری (Displacement)
+            if df['Close'].iloc[i] < df['Open'].iloc[i] and (df['Open'].iloc[i] - df['Close'].iloc[i]) > (df['ATR'].iloc[i] * 1.2):
+                # پیدا کردن آخرین کندل صعودی قبل از این حرکت (همون OB که مدنظر تو بود)
+                for j in range(i-1, i-5, -1):
+                    if df['Close'].iloc[j] > df['Open'].iloc[j]:
+                        ob_zone, ob_idx, ob_type = (df['Low'].iloc[j], df['High'].iloc[j]), j, "BEARISH"
+                        break
+                if ob_zone: break
+            
+            # پیدا کردن کندل صعودی انفجاری
+            if df['Close'].iloc[i] > df['Open'].iloc[i] and (df['Close'].iloc[i] - df['Open'].iloc[i]) > (df['ATR'].iloc[i] * 1.2):
+                for j in range(i-1, i-5, -1):
+                    if df['Close'].iloc[j] < df['Open'].iloc[j]:
+                        ob_zone, ob_idx, ob_type = (df['Low'].iloc[j], df['High'].iloc[j]), j, "BULLISH"
+                        break
+                if ob_zone: break
 
-        # 6. سیستم امتیازدهی بر اساس استراتژی انتخاب شده
+        # پیدا کردن جدیدترین FVG
+        for i in range(len(df)-2, len(df)-80, -1):
+            if df['Low'].iloc[i] > df['High'].iloc[i-2]: # Bullish FVG
+                fvg_zone, fvg_idx, fvg_type = (df['High'].iloc[i-2], df['Low'].iloc[i]), i, "BULLISH"
+                break
+            elif df['High'].iloc[i] < df['Low'].iloc[i-2]: # Bearish FVG
+                fvg_zone, fvg_idx, fvg_type = (df['High'].iloc[i], df['Low'].iloc[i-2]), i, "BEARISH"
+                break
+
+        # 6. سیستم امتیازدهی
         score = 0
         reasons = []
         
-        # SMC Logic
         if strategy in ["SMC", "COMBINED"]:
             if "BOS" in structure: score += 3; reasons.append("[SMC] BOS تایید شد")
-            if ob_zone: score += 2; reasons.append("[SMC] OB معتبر یافت شد")
+            if ob_zone: score += 2; reasons.append("[SMC] OB معتبر (Displacement) یافت شد")
             if (macro_trend == "BULLISH" and "DISCOUNT" in pd_status) or (macro_trend == "BEARISH" and "PREMIUM" in pd_status):
                 score += 2; reasons.append("[SMC] هم‌سویی با ناحیه قیمتی")
 
-        # ICT Logic
         if strategy in ["ICT", "COMBINED"]:
             if is_sweep: score += 2; reasons.append("[ICT] شکار نقدینگی (Sweep)")
             if fvg_zone: score += 2; reasons.append("[ICT] FVG فعال")
@@ -158,7 +174,7 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
             if (time(7, 0) <= now_utc <= time(10, 0)) or (time(13, 30) <= now_utc <= time(16, 0)):
                 score += 1; reasons.append("[ICT] در Killzone")
 
-        # MTF Alignment Check
+        # MTF Check
         mtf_warning = ""
         if htf_trend != "UNKNOWN":
             if (htf_trend == "BULLISH" and "BEARISH" in structure) or (htf_trend == "BEARISH" and "BULLISH" in structure):
@@ -167,7 +183,7 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
             else:
                 score += 1; reasons.append(f"هم‌سویی با تایم‌فریم {htf_interval}")
 
-        # 7. سیگنال نهایی
+        # 7. سیگنال
         signal = "WAIT (منتظر بمانید)"
         entry_price, sl_price, tp_price = None, None, None
 
@@ -185,7 +201,6 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
         if entry_price and strategy != "WAIT":
             save_signal(symbol, interval, strategy, signal, entry_price, sl_price, tp_price)
 
-        # ساخت متن
         tf_map = {"1m": "1 Min", "5m": "5 Min", "15m": "15 Min", "30m": "30 Min", "1h": "1 Hour", "4h": "4 Hour"}
         sym_display = symbol[:3] + "/" + symbol[3:] if len(symbol) == 6 else symbol
 
@@ -218,7 +233,7 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
         }, None
     except Exception as e:
         return None, None, f"❌ خطا: {str(e)}"
-
+        
 # ==========================================
 # بخش ۳: رسم چارت
 # ==========================================
