@@ -1,3 +1,4 @@
 biquote
 python-telegram-bot
 pandas
+mplfinance
