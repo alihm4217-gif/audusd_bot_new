@@ -6,14 +6,14 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 from datetime import datetime
 from biquote import Biquote
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 bq = Biquote()
 
 # ==========================================
-# بخش ۱: منطق تحلیل و پیدا کردن BOS/CHoCH
+# بخش ۱: منطق تحلیل و چارت (همون کدهای قبلی)
 # ==========================================
 def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
     try:
@@ -40,12 +40,10 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
         recent_high = df['High'].tail(20).max()
         recent_low = df['Low'].tail(20).min()
 
-        # روند و ساختار کلی
         df['ema20'] = df['Close'].ewm(span=20, adjust=False).mean()
         df['ema50'] = df['Close'].ewm(span=50, adjust=False).mean()
         trend = "BULLISH (صعودی)" if df['ema20'].iloc[-1] > df['ema50'].iloc[-1] else "BEARISH (نزولی)"
 
-        # پیدا کردن آخرین سقف و کف مهم برای BOS/CHoCH
         swing_high_idx = df['High'].iloc[-60:-1].idxmax()
         swing_low_idx = df['Low'].iloc[-60:-1].idxmin()
         swing_high = df['High'].loc[swing_high_idx]
@@ -54,7 +52,6 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
         structure = "خنثی (Ranging)"
         bos_choch = None
         
-        # تشخیص BOS یا CHoCH
         if current_close > swing_high:
             structure = "BOS صعودی (شکست سقف)"
             bos_choch = {"type": "BOS", "level": swing_high, "idx": df.index.get_loc(swing_high_idx), "color": "#00E676"}
@@ -62,14 +59,12 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
             structure = "BOS نزولی (شکست کف)"
             bos_choch = {"type": "CHoCH", "level": swing_low, "idx": df.index.get_loc(swing_low_idx), "color": "#FF5252"}
 
-        # نقدینگی
         liquidity_sweep = "ندارد"
         if df['High'].iloc[-1] > recent_high and df['Close'].iloc[-1] < recent_high:
             liquidity_sweep = "شکار نقدینگی بالا (Sweep High)"
         elif df['Low'].iloc[-1] < recent_low and df['Close'].iloc[-1] > recent_low:
             liquidity_sweep = "شکار نقدینگی پایین (Sweep Low)"
 
-        # پیدا کردن OB
         ob_zone, ob_idx, ob_type = None, None, None
         for i in range(len(df)-30, len(df)-2):
             if df['Close'].iloc[i] < df['Open'].iloc[i] and df['Close'].iloc[i+1] > df['High'].iloc[i]:
@@ -119,21 +114,17 @@ def analyze_ict_pro(symbol="AUDUSD", interval="5m", limit=300):
     except Exception as e:
         return None, None, f"❌ خطا: {str(e)}"
 
-# ==========================================
-# بخش ۲: رسم چارت (حذف FVG و اضافه شدن BOS/CHoCH)
-# ==========================================
 def generate_chart(df, signal_data):
     try:
         mc = mpf.make_marketcolors(up='white', down='#2962FF', edge='#2962FF', wick='#2962FF')
         s = mpf.make_mpf_style(marketcolors=mc, gridstyle='-', y_on_right=True, facecolor='white', edgecolor='white', figcolor='white', gridcolor='#F0F0F0', rc={'axes.labelcolor': 'black', 'xtick.color': 'black', 'ytick.color': 'black'})
         
-        plot_data = df.tail(70).copy() # 70 کندل برای زوم بهتر
+        plot_data = df.tail(70).copy() 
         fig, axes = mpf.plot(plot_data, type='candle', style=s, volume=False, returnfig=True, figsize=(10, 6), scale_padding={'left': 0.5, 'right': 1.5, 'top': 1, 'bottom': 1}, xrotation=0)
         ax = axes[0]
         ax.set_xticklabels([])
         offset, end_x = len(df) - 70, 69
 
-        # کشیدن باکس OB (فقط OB، بدون FVG)
         if signal_data['ob_zone'] and signal_data['ob_idx'] is not None:
             start_x = signal_data['ob_idx'] - offset
             if start_x >= 0:
@@ -142,17 +133,13 @@ def generate_chart(df, signal_data):
                 ax.hlines((y_top+y_bot)/2, start_x, end_x, colors='#444', linestyles='dashed', linewidth=1, zorder=2)
                 ax.text(start_x + (end_x-start_x)/2, (y_top+y_bot)/2, 'OB', fontsize=14, fontweight='bold', color='#555', ha='center', va='center', zorder=3)
 
-        # کشیدن خط BOS یا CHoCH
         if signal_data['bos_choch']:
             bc = signal_data['bos_choch']
             start_x = bc['idx'] - offset
             if start_x >= 0:
-                # خط افقی از سقف/کف شکسته شده تا آخر چارت
                 ax.hlines(bc['level'], start_x, end_x, colors=bc['color'], linestyles='solid', linewidth=1.5, zorder=2)
-                # نوشتن متن BOS یا CHoCH
                 ax.text(start_x + (end_x-start_x)/2, bc['level'], bc['type'], fontsize=12, fontweight='bold', color=bc['color'], ha='center', va='bottom', zorder=3)
 
-        # خطوط Entry, SL, TP
         if signal_data['entry']: ax.axhline(y=signal_data['entry'], color='#FF9800', linestyle='--', linewidth=1.5)
         if signal_data['sl']: ax.axhline(y=signal_data['sl'], color='#F44336', linestyle='--', linewidth=1.5)
         if signal_data['tp']: ax.axhline(y=signal_data['tp'], color='#4CAF50', linestyle='--', linewidth=1.5)
@@ -167,8 +154,13 @@ def generate_chart(df, signal_data):
         return None
 
 # ==========================================
-# بخش ۳: منوها و دکمه‌ها (UX حرفه‌ای)
+# بخش ۲: منوها و دکمه‌ها (با کیبورد یک دکمه‌ای)
 # ==========================================
+
+# ساخت دکمه دائمی پایین صفحه (فقط یک دکمه شیک)
+def get_persistent_keyboard():
+    keyboard = [[KeyboardButton("🏠 منوی اصلی (Main Menu)")]]
+    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True, is_persistent=True)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
@@ -184,7 +176,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     if update.message:
+        # کیبورد پایین فقط موقع استارت ساخته میشه
         await update.message.reply_text(text, reply_markup=reply_markup, parse_mode='Markdown')
+        await update.message.reply_text("برای دسترسی سریع همیشه از دکمه زیر استفاده کنید 👇", reply_markup=get_persistent_keyboard())
     else:
         await update.callback_query.message.edit_text(text, reply_markup=reply_markup, parse_mode='Markdown')
 
@@ -240,15 +234,11 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.edit_text(error)
             return
 
-        # ارسال متن تحلیل
         await query.message.reply_text(signal_data['msg'], parse_mode='Markdown')
-        
-        # ارسال چارت
         chart_buf = generate_chart(df, signal_data)
         if chart_buf:
             await query.message.reply_photo(photo=chart_buf, caption=f"📈 **{symbol} - {signal_data['tf']}**")
         
-        # دکمه‌های تغییر سریع برای اینکه کاربر مجبور نشه از اول بیاد
         quick_keyboard = [
             [InlineKeyboardButton("⏱ تغییر تایم‌فریم", callback_data=f"back_tf_{symbol}"), InlineKeyboardButton("💱 تغییر جفت‌ارز", callback_data="menu_analyze")],
             [InlineKeyboardButton("🏠 منوی اصلی", callback_data="menu_main")]
@@ -258,7 +248,6 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.delete_message()
 
     elif data.startswith("back_tf_"):
-        # برگشت به منوی تایم فریم با حفظ جفت ارز فعلی
         symbol = data.replace("back_tf_", "")
         await show_timeframe_menu(query, symbol)
 
@@ -266,8 +255,10 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text.lower()
-    if "سیگنال" in text or "signal" in text or "تحلیل" in text:
+    text = update.message.text
+    if text == "🏠 منوی اصلی (Main Menu)":
+        await start(update, context)
+    elif "سیگنال" in text.lower() or "signal" in text.lower() or "تحلیل" in text.lower():
         await show_analyze_menu(update, context)
 
 def main():
