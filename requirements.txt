@@ -1,6 +1,6 @@
 biquote
-python-telegram-bot
+python-telegram-bot[job-queue]
 pandas
-mplfinance
-six
 numpy
+mplfinance
+gtts
