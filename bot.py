@@ -15,14 +15,19 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 bq = Biquote()
 
 # ==========================================
-# بخش ۱: دیتابیس پیشرفته (ژورنال)
+# بخش ۱: دیتابیس (ژورنال پیشرفته)
 # ==========================================
 def init_db():
     conn = sqlite3.connect('journal.db')
     c = conn.cursor()
     c.execute('''CREATE TABLE IF NOT EXISTS journal 
                  (id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT, symbol TEXT, tf TEXT, strategy TEXT, 
-                  signal TEXT, entry TEXT, sl TEXT, tp TEXT, status TEXT, note TEXT)''')
+                  signal TEXT, entry TEXT, sl TEXT, tp TEXT, status TEXT, note TEXT, image_id TEXT)''')
+    # برای دیتابیس‌های قدیمی که ستون عکس ندارن
+    try:
+        c.execute("ALTER TABLE journal ADD COLUMN image_id TEXT")
+    except sqlite3.OperationalError:
+        pass
     conn.commit()
     conn.close()
 
@@ -30,8 +35,8 @@ def save_to_journal(symbol, tf, strategy, signal, entry, sl, tp):
     conn = sqlite3.connect('journal.db')
     c = conn.cursor()
     date_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    c.execute("INSERT INTO journal (date, symbol, tf, strategy, signal, entry, sl, tp, status, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", 
-              (date_str, symbol, tf, strategy, signal, str(entry), str(sl), str(tp), "Pending", ""))
+    c.execute("INSERT INTO journal (date, symbol, tf, strategy, signal, entry, sl, tp, status, note, image_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", 
+              (date_str, symbol, tf, strategy, signal, str(entry), str(sl), str(tp), "Pending", "", None))
     journal_id = c.lastrowid
     conn.commit()
     conn.close()
@@ -65,15 +70,18 @@ def get_journal_item(j_id):
     conn.close()
     return row
 
-def update_journal_item(j_id, status, note):
+def update_journal_item(j_id, status, note, image_id=None):
     conn = sqlite3.connect('journal.db')
     c = conn.cursor()
-    c.execute("UPDATE journal SET status=?, note=? WHERE id=?", (status, note, j_id))
+    if image_id:
+        c.execute("UPDATE journal SET status=?, note=?, image_id=? WHERE id=?", (status, note, image_id, j_id))
+    else:
+        c.execute("UPDATE journal SET status=?, note=? WHERE id=?", (status, note, j_id))
     conn.commit()
     conn.close()
 
 # ==========================================
-# بخش ۲: موتور تحلیل (ICT + SMC + MTF + Multiple POIs)
+# بخش ۲: موتور تحلیل (اولویت با OB های Fresh)
 # ==========================================
 def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
     try:
@@ -97,7 +105,6 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
         current_close = df['Close'].iloc[-1]
         digits = 2 if "XAU" in symbol else 5
 
-        # --- تحلیل MTF ---
         htf_map = {"1m": "15m", "5m": "1h", "15m": "4h", "30m": "4h", "1h": "4h", "4h": "4h"}
         htf_interval = htf_map.get(interval, "1h")
         htf_trend = "UNKNOWN"
@@ -111,17 +118,14 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
                 ema200_htf = df_htf['close'].ewm(span=200, adjust=False).mean().iloc[-1]
                 htf_trend = "BULLISH" if ema50_htf > ema200_htf else "BEARISH"
 
-        # 1. روند کلان
         df['ema50'] = df['Close'].ewm(span=50, adjust=False).mean()
         df['ema200'] = df['Close'].ewm(span=200, adjust=False).mean()
         macro_trend = "BULLISH" if df['ema50'].iloc[-1] > df['ema200'].iloc[-1] else "BEARISH"
 
-        # 2. ATR
         df['TR'] = np.maximum(df['High'] - df['Low'], np.maximum(abs(df['High'] - df['Close'].shift()), abs(df['Low'] - df['Close'].shift())))
         df['ATR'] = df['TR'].rolling(window=14).mean()
         atr = df['ATR'].iloc[-1]
 
-        # 3. ساختار
         recent_high = df['High'].tail(30).max()
         recent_low = df['Low'].tail(30).min()
         structure = "RANGING"
@@ -144,36 +148,35 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
                 structure = "BOS BEARISH"
                 bos_choch = {"type": "CHoCH", "level": recent_low, "color": "#FF5252"}
 
-        # 4. پریمیوم/دیسکانت
         high_range = df['High'].tail(60).max()
         low_range = df['Low'].tail(60).min()
         equilibrium = (high_range + low_range) / 2
         pd_status = "PREMIUM" if current_close > equilibrium else "DISCOUNT"
 
         # ==========================================
-        # 5. پیدا کردن چندین OB و FVG (Fresh/Tested)
+        # پیدا کردن OB و FVG (با اولویت Fresh ها)
         # ==========================================
         obs = []
         fvgs = []
 
-        # پیدا کردن OBها (تا ۳ تا)
+        # پیدا کردن OBها
         for i in range(len(df)-2, len(df)-100, -1):
-            if len(obs) >= 3: break
+            if len(obs) >= 4: break # حداکثر ۴ تا OB پیدا کن
             
-            # Bearish OB
+            # Bearish OB (کندل صعودی قبل از حرکت نزولی شارپ)
             if df['Close'].iloc[i] < df['Open'].iloc[i] and (df['Open'].iloc[i] - df['Close'].iloc[i]) > (df['ATR'].iloc[i] * 1.2):
-                for j in range(i-1, i-5, -1):
+                for j in range(i-1, i-4, -1):
                     if df['Close'].iloc[j] > df['Open'].iloc[j]:
                         zone = (df['Low'].iloc[j], df['High'].iloc[j])
-                        # چک کردن تست شدن
                         tested = False
+                        # بررسی اینکه آیا قیمت بعد از OB به ناحیه برگشته یا نه
                         if df['High'].iloc[j+1:].max() >= zone[0]: tested = True
                         obs.append({"zone": zone, "idx": j, "type": "BEARISH", "status": "Tested" if tested else "Fresh"})
                         break
             
-            # Bullish OB
+            # Bullish OB (کندل نزولی قبل از حرکت صعودی شارپ)
             if df['Close'].iloc[i] > df['Open'].iloc[i] and (df['Close'].iloc[i] - df['Open'].iloc[i]) > (df['ATR'].iloc[i] * 1.2):
-                for j in range(i-1, i-5, -1):
+                for j in range(i-1, i-4, -1):
                     if df['Close'].iloc[j] < df['Open'].iloc[j]:
                         zone = (df['Low'].iloc[j], df['High'].iloc[j])
                         tested = False
@@ -181,37 +184,47 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
                         obs.append({"zone": zone, "idx": j, "type": "BULLISH", "status": "Tested" if tested else "Fresh"})
                         break
 
-        # پیدا کردن FVGها (تا ۳ تا)
+        # مرتب‌سازی OBها: اول Fresh ها، بعد Tested ها (و جدیدترها اولویت دارن)
+        obs_fresh = [o for o in obs if o['status'] == "Fresh"]
+        obs_tested = [o for o in obs if o['status'] == "Tested"]
+        obs = (obs_fresh + obs_tested)[:3] # فقط ۳ تا برای نمایش
+
+        # پیدا کردن FVGها
         for i in range(len(df)-2, len(df)-100, -1):
-            if len(fvgs) >= 3: break
+            if len(fvgs) >= 4: break
             
-            # Bullish FVG
             if df['Low'].iloc[i] > df['High'].iloc[i-2]:
                 zone = (df['High'].iloc[i-2], df['Low'].iloc[i])
                 tested = False
                 if df['Low'].iloc[i+1:].min() <= zone[1]: tested = True
                 fvgs.append({"zone": zone, "idx": i, "type": "BULLISH", "status": "Tested" if tested else "Fresh"})
-            
-            # Bearish FVG
             elif df['High'].iloc[i] < df['Low'].iloc[i-2]:
                 zone = (df['High'].iloc[i], df['Low'].iloc[i-2])
                 tested = False
                 if df['High'].iloc[i+1:].max() >= zone[0]: tested = True
                 fvgs.append({"zone": zone, "idx": i, "type": "BEARISH", "status": "Tested" if tested else "Fresh"})
 
-        # 6. سیستم امتیازدهی
+        fvg_fresh = [f for f in fvgs if f['status'] == "Fresh"]
+        fvg_tested = [f for f in fvgs if f['status'] == "Tested"]
+        fvgs = (fvg_fresh + fvg_tested)[:3]
+
+        # ==========================================
+        # سیستم امتیازدهی
+        # ==========================================
         score = 0
         reasons = []
         
         if strategy in ["SMC", "COMBINED"]:
             if "BOS" in structure: score += 3; reasons.append("[SMC] BOS تایید شد")
-            if obs: score += 2; reasons.append(f"[SMC] {len(obs)} اردربلاک معتبر یافت شد")
+            if len(obs_fresh) > 0: score += 3; reasons.append(f"[SMC] OB دست‌نخورده یافت شد")
+            elif len(obs_tested) > 0: score += 1; reasons.append(f"[SMC] OB تست‌شده یافت شد")
+            
             if (macro_trend == "BULLISH" and "DISCOUNT" in pd_status) or (macro_trend == "BEARISH" and "PREMIUM" in pd_status):
                 score += 2; reasons.append("[SMC] هم‌سویی با ناحیه قیمتی")
 
         if strategy in ["ICT", "COMBINED"]:
             if is_sweep: score += 2; reasons.append("[ICT] شکار نقدینگی (Sweep)")
-            if fvgs: score += 2; reasons.append(f"[ICT] {len(fvgs)} شکاف FVG یافت شد")
+            if len(fvg_fresh) > 0: score += 2; reasons.append("[ICT] FVG دست‌نخورده")
             now_utc = datetime.utcnow().time()
             if (time(7, 0) <= now_utc <= time(10, 0)) or (time(13, 30) <= now_utc <= time(16, 0)):
                 score += 1; reasons.append("[ICT] در Killzone")
@@ -219,21 +232,20 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
         mtf_warning = ""
         if htf_trend != "UNKNOWN":
             if (htf_trend == "BULLISH" and "BEARISH" in structure) or (htf_trend == "BEARISH" and "BULLISH" in structure):
-                mtf_warning = f"⚠️ هشدار MTF: روند {htf_interval} مخالف سیگنال فعلی است!"
+                mtf_warning = f"⚠️ هشدار MTF: روند {htf_interval} مخالف سیگنال است!"
                 score -= 2
             else:
-                score += 1; reasons.append(f"هم‌سویی با تایم‌فریم {htf_interval}")
+                score += 1; reasons.append(f"هم‌سویی با {htf_interval}")
 
-        # 7. سیگنال
         signal = "WAIT (منتظر بمانید)"
         entry_price, sl_price, tp_price = None, None, None
 
-        if score >= 6 and "BULLISH" in structure and macro_trend == "BULLISH":
+        if score >= 7 and "BULLISH" in structure and macro_trend == "BULLISH":
             signal = "BUY (خرید)"
             entry_price = current_close
             sl_price = entry_price - (atr * 1.5)
             tp_price = entry_price + (atr * 4.5)
-        elif score >= 6 and "BEARISH" in structure and macro_trend == "BEARISH":
+        elif score >= 7 and "BEARISH" in structure and macro_trend == "BEARISH":
             signal = "SELL (فروش)"
             entry_price = current_close
             sl_price = entry_price + (atr * 1.5)
@@ -272,17 +284,17 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
         return None, None, f"❌ خطا: {str(e)}"
 
 # ==========================================
-# بخش ۳: رسم چارت (تمیز با خطوط ممتد)
+# بخش ۳: رسم چارت (خطوط نازک و رنگی)
 # ==========================================
 def generate_chart(df, signal_data):
     try:
         mc = mpf.make_marketcolors(up='white', down='#2962FF', edge='#2962FF', wick='#2962FF')
-        s = mpf.make_mpf_style(marketcolors=mc, gridstyle='-', y_on_right=True, facecolor='white', edgecolor='white', figcolor='white', gridcolor='#F0F0F0', rc={'axes.labelcolor': 'black', 'xtick.color': 'black', 'ytick.color': 'black', 'font.size': 11})
+        s = mpf.make_mpf_style(marketcolors=mc, gridstyle='-', y_on_right=True, facecolor='white', edgecolor='white', figcolor='white', gridcolor='#F0F0F0', rc={'axes.labelcolor': 'black', 'xtick.color': 'black', 'ytick.color': 'black', 'font.size': 10})
         
         plot_data = df.tail(90).copy() 
         apds = [
-            mpf.make_addplot(signal_data['ema50'], color='#FF9800', width=1.5),
-            mpf.make_addplot(signal_data['ema200'], color='#E91E63', width=1.5)
+            mpf.make_addplot(signal_data['ema50'], color='#FF9800', width=1.2),
+            mpf.make_addplot(signal_data['ema200'], color='#E91E63', width=1.2)
         ]
         
         fig, axes = mpf.plot(plot_data, type='candle', style=s, volume=False, addplot=apds, returnfig=True, figsize=(12, 7), scale_padding={'left': 0.5, 'right': 1.5, 'top': 1, 'bottom': 1}, xrotation=0)
@@ -290,46 +302,48 @@ def generate_chart(df, signal_data):
         ax.set_xticklabels([])
         offset, end_x = len(df) - 90, 89
 
-        # رسم OBها (بدون رنگ، فقط خط ممتد)
+        # رسم OBها
         if signal_data['strategy'] in ["SMC", "COMBINED"]:
             for ob in signal_data['obs']:
                 start_x = ob['idx'] - offset
                 if start_x >= 0:
                     y_bot, y_top = ob['zone']
                     color = '#2962FF' if ob['type'] == "BULLISH" else '#F44336'
+                    # خطوط نازک و بدون رنگ داخل
                     ax.add_patch(patches.Rectangle((start_x, y_bot), end_x - start_x, y_top - y_bot, 
-                                                   linewidth=2, edgecolor=color, facecolor='none', linestyle='-', zorder=1))
-                    ax.text(start_x + 2, (y_top+y_bot)/2, f"OB ({ob['type'][0]} - {ob['status']})", 
-                            fontsize=10, fontweight='bold', color=color, ha='left', va='center', zorder=3)
+                                                   linewidth=1.2, edgecolor=color, facecolor='none', zorder=1))
+                    # قرار دادن متن در سمت چپ باکس
+                    ax.text(start_x + 1, (y_top+y_bot)/2, f"OB ({ob['type'][0]}-{ob['status']})", 
+                            fontsize=9, fontweight='bold', color=color, ha='left', va='center', zorder=3)
 
-        # رسم FVGها (بدون رنگ، فقط خط ممتد)
+        # رسم FVGها
         if signal_data['strategy'] in ["ICT", "COMBINED"]:
             for fvg in signal_data['fvgs']:
                 start_x = fvg['idx'] - offset
                 if start_x >= 0:
                     y_bot, y_top = fvg['zone']
                     ax.add_patch(patches.Rectangle((start_x, y_bot), end_x - start_x, y_top - y_bot, 
-                                                   linewidth=1.5, edgecolor='#FFD700', facecolor='none', linestyle='-', zorder=1))
-                    ax.text(start_x + 2, (y_top+y_bot)/2, f"FVG ({fvg['status']})", 
+                                                   linewidth=1.2, edgecolor='#FFD700', facecolor='none', zorder=1))
+                    ax.text(start_x + 1, (y_top+y_bot)/2, f"FVG ({fvg['status']})", 
                             fontsize=9, fontweight='bold', color='#B8860B', ha='left', va='center', zorder=3)
 
         if signal_data['bos_choch']:
             bc = signal_data['bos_choch']
-            ax.axhline(y=bc['level'], color=bc['color'], linestyle='solid', linewidth=2, zorder=2)
-            ax.text(end_x, bc['level'], f' {bc["type"]} ', fontsize=12, fontweight='bold', color='white', bbox=dict(facecolor=bc['color'], alpha=0.8, edgecolor='none'), ha='right', va='bottom', zorder=3)
+            ax.axhline(y=bc['level'], color=bc['color'], linestyle='solid', linewidth=1.5, zorder=2)
+            ax.text(end_x, bc['level'], f' {bc["type"]} ', fontsize=11, fontweight='bold', color='white', bbox=dict(facecolor=bc['color'], alpha=0.8, edgecolor='none'), ha='right', va='bottom', zorder=3)
 
         if signal_data.get('eq'):
-            ax.axhline(y=signal_data['eq'], color='#9E9E9E', linestyle='-.', linewidth=1.5, zorder=2)
+            ax.axhline(y=signal_data['eq'], color='#9E9E9E', linestyle='-.', linewidth=1.2, zorder=2)
 
         if signal_data['entry']:
-            ax.axhline(y=signal_data['entry'], color='#FF9800', linestyle='--', linewidth=2, zorder=2)
-            ax.text(end_x, signal_data['entry'], f' ENTRY: {signal_data["entry"]:.{signal_data["digits"]}f} ', fontsize=11, fontweight='bold', color='white', bbox=dict(facecolor='#FF9800', alpha=0.9, edgecolor='none'), ha='right', va='bottom', zorder=3)
+            ax.axhline(y=signal_data['entry'], color='#FF9800', linestyle='--', linewidth=1.5, zorder=2)
+            ax.text(end_x, signal_data['entry'], f' ENTRY: {signal_data["entry"]:.{signal_data["digits"]}f} ', fontsize=10, fontweight='bold', color='white', bbox=dict(facecolor='#FF9800', alpha=0.9, edgecolor='none'), ha='right', va='bottom', zorder=3)
         if signal_data['sl']:
-            ax.axhline(y=signal_data['sl'], color='#F44336', linestyle='--', linewidth=2, zorder=2)
-            ax.text(end_x, signal_data['sl'], f' STOP LOSS: {signal_data["sl"]:.{signal_data["digits"]}f} ', fontsize=11, fontweight='bold', color='white', bbox=dict(facecolor='#F44336', alpha=0.9, edgecolor='none'), ha='right', va='bottom', zorder=3)
+            ax.axhline(y=signal_data['sl'], color='#F44336', linestyle='--', linewidth=1.5, zorder=2)
+            ax.text(end_x, signal_data['sl'], f' STOP LOSS: {signal_data["sl"]:.{signal_data["digits"]}f} ', fontsize=10, fontweight='bold', color='white', bbox=dict(facecolor='#F44336', alpha=0.9, edgecolor='none'), ha='right', va='bottom', zorder=3)
         if signal_data['tp']:
-            ax.axhline(y=signal_data['tp'], color='#4CAF50', linestyle='--', linewidth=2, zorder=2)
-            ax.text(end_x, signal_data['tp'], f' TAKE PROFIT: {signal_data["tp"]:.{signal_data["digits"]}f} ', fontsize=11, fontweight='bold', color='white', bbox=dict(facecolor='#4CAF50', alpha=0.9, edgecolor='none'), ha='right', va='bottom', zorder=3)
+            ax.axhline(y=signal_data['tp'], color='#4CAF50', linestyle='--', linewidth=1.5, zorder=2)
+            ax.text(end_x, signal_data['tp'], f' TAKE PROFIT: {signal_data["tp"]:.{signal_data["digits"]}f} ', fontsize=10, fontweight='bold', color='white', bbox=dict(facecolor='#4CAF50', alpha=0.9, edgecolor='none'), ha='right', va='bottom', zorder=3)
 
         buf = io.BytesIO()
         plt.savefig(buf, dpi=200, bbox_inches='tight', facecolor=fig.get_facecolor())
@@ -341,7 +355,7 @@ def generate_chart(df, signal_data):
         return None
 
 # ==========================================
-# بخش ۴: رابط کاربری و منوها
+# بخش ۴: رابط کاربری و ژورنال (با قابلیت عکس)
 # ==========================================
 def get_persistent_keyboard():
     return ReplyKeyboardMarkup([[KeyboardButton("🏠 منوی اصلی (Main Menu)")]], resize_keyboard=True, is_persistent=True)
@@ -412,15 +426,21 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         keyboard = [
             [InlineKeyboardButton("✅ برد", callback_data=f"jstat_{j_id}_Win"), InlineKeyboardButton("❌ باخت", callback_data=f"jstat_{j_id}_Loss")],
             [InlineKeyboardButton("⚖️ سر به سر", callback_data=f"jstat_{j_id}_BE"), InlineKeyboardButton("📝 افزودن یادداشت", callback_data=f"jnote_{j_id}")],
+            [InlineKeyboardButton("📷 افزودن عکس چارت", callback_data=f"jphoto_{j_id}")],
             [InlineKeyboardButton("🔙 بازگشت به ژورنال", callback_data="menu_journal")]
         ]
+        
         await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
+        
+        # اگر عکسی قبلا ثبت شده بود، بفرست
+        if item[11]:
+            await query.message.reply_photo(photo=item[11], caption="📷 عکس ثبت‌شده برای این سیگنال")
 
     elif data.startswith("jstat_"):
         parts = data.split("_")
         j_id, status = int(parts[1]), parts[2]
         item = get_journal_item(j_id)
-        update_journal_item(j_id, status, item[10])
+        update_journal_item(j_id, status, item[10], item[11])
         await query.answer(f"وضعیت به {status} تغییر کرد.")
         await menu_handler(update, context)
 
@@ -428,6 +448,11 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         j_id = int(data.split("_")[1])
         context.user_data['note_j_id'] = j_id
         await query.message.edit_text("📝 لطفاً یادداشت خود را برای این سیگنال تایپ کرده و بفرستید:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 انصراف", callback_data=f"jrnl_{j_id}")]]))
+
+    elif data.startswith("jphoto_"):
+        j_id = int(data.split("_")[1])
+        context.user_data['photo_j_id'] = j_id
+        await query.message.edit_text("📷 لطفاً عکس چارت خود را برای این سیگنال ارسال کنید:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 انصراف", callback_data=f"jrnl_{j_id}")]]))
 
     elif data.startswith("sym_"):
         context.user_data['symbol'] = data.replace("sym_", "")
@@ -455,7 +480,6 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if chart_buf:
             await query.message.reply_photo(photo=chart_buf)
         
-        # ذخیره داده‌های سیگنال برای ثبت در ژورنال
         context.user_data['last_signal'] = {
             "symbol": symbol, "tf": tf, "strategy": strategy, "signal": signal_data['raw_signal'],
             "entry": signal_data['entry'], "sl": signal_data['sl'], "tp": signal_data['tp']
@@ -505,11 +529,22 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.user_data.get('note_j_id'):
         j_id = context.user_data['note_j_id']
         item = get_journal_item(j_id)
-        update_journal_item(j_id, item[9], text)
+        update_journal_item(j_id, item[9], text, item[11])
         context.user_data['note_j_id'] = None
         
         keyboard = [[InlineKeyboardButton("🔙 بازگشت به ژورنال", callback_data=f"jrnl_{j_id}")]]
         await update.message.reply_text("✅ یادداشت ذخیره شد.", reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.user_data.get('photo_j_id'):
+        j_id = context.user_data['photo_j_id']
+        photo_file_id = update.message.photo[-1].file_id
+        item = get_journal_item(j_id)
+        update_journal_item(j_id, item[9], item[10], photo_file_id)
+        context.user_data['photo_j_id'] = None
+        
+        keyboard = [[InlineKeyboardButton("🔙 بازگشت به ژورنال", callback_data=f"jrnl_{j_id}")]]
+        await update.message.reply_text("✅ عکس با موفقیت به سیگنال متصل شد.", reply_markup=InlineKeyboardMarkup(keyboard))
 
 def main():
     if not TELEGRAM_BOT_TOKEN: return
@@ -519,6 +554,7 @@ def main():
     app.add_handler(CommandHandler("analyze", show_analyze_menu))
     app.add_handler(CallbackQueryHandler(menu_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     print("✅ Terminal is running...")
     app.run_polling()
 
