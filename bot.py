@@ -9,44 +9,71 @@ import matplotlib.patches as patches
 from datetime import datetime, time
 from biquote import Biquote
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler, ConversationHandler
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 bq = Biquote()
 
 # ==========================================
-# بخش ۱: دیتابیس (ژورنال سیگنال‌ها)
+# بخش ۱: دیتابیس پیشرفته (ژورنال)
 # ==========================================
 def init_db():
-    conn = sqlite3.connect('signals.db')
+    conn = sqlite3.connect('journal.db')
     c = conn.cursor()
     c.execute('''CREATE TABLE IF NOT EXISTS journal 
-                 (date TEXT, symbol TEXT, tf TEXT, strategy TEXT, signal TEXT, entry TEXT, sl TEXT, tp TEXT)''')
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT, symbol TEXT, tf TEXT, strategy TEXT, 
+                  signal TEXT, entry TEXT, sl TEXT, tp TEXT, status TEXT, note TEXT)''')
     conn.commit()
     conn.close()
 
-def save_signal(symbol, tf, strategy, signal, entry, sl, tp):
-    conn = sqlite3.connect('signals.db')
+def save_to_journal(symbol, tf, strategy, signal, entry, sl, tp):
+    conn = sqlite3.connect('journal.db')
     c = conn.cursor()
     date_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    c.execute("INSERT INTO journal VALUES (?, ?, ?, ?, ?, ?, ?, ?)", 
-              (date_str, symbol, tf, strategy, signal, str(entry), str(sl), str(tp)))
+    c.execute("INSERT INTO journal (date, symbol, tf, strategy, signal, entry, sl, tp, status, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", 
+              (date_str, symbol, tf, strategy, signal, str(entry), str(sl), str(tp), "Pending", ""))
+    journal_id = c.lastrowid
     conn.commit()
     conn.close()
+    return journal_id
 
-def get_journal():
-    conn = sqlite3.connect('signals.db')
+def get_journal_list():
+    conn = sqlite3.connect('journal.db')
     c = conn.cursor()
-    c.execute("SELECT * FROM journal ORDER BY date DESC LIMIT 10")
+    c.execute("SELECT id, date, symbol, tf, signal, status FROM journal ORDER BY id DESC LIMIT 5")
     rows = c.fetchall()
     conn.close()
     return rows
 
+def get_journal_stats():
+    conn = sqlite3.connect('journal.db')
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) FROM journal WHERE status='Win'")
+    wins = c.fetchone()[0]
+    c.execute("SELECT COUNT(*) FROM journal WHERE status='Loss'")
+    losses = c.fetchone()[0]
+    conn.close()
+    total = wins + losses
+    win_rate = (wins / total * 100) if total > 0 else 0
+    return wins, losses, win_rate
+
+def get_journal_item(j_id):
+    conn = sqlite3.connect('journal.db')
+    c = conn.cursor()
+    c.execute("SELECT * FROM journal WHERE id=?", (j_id,))
+    row = c.fetchone()
+    conn.close()
+    return row
+
+def update_journal_item(j_id, status, note):
+    conn = sqlite3.connect('journal.db')
+    c = conn.cursor()
+    c.execute("UPDATE journal SET status=?, note=? WHERE id=?", (status, note, j_id))
+    conn.commit()
+    conn.close()
+
 # ==========================================
-# بخش ۲: موتور تحلیل (ICT + SMC + MTF)
-# ==========================================
-# ==========================================
-# موتور تحلیل (اصلاح شده با OB دقیق)
+# بخش ۲: موتور تحلیل (ICT + SMC + MTF + Multiple POIs)
 # ==========================================
 def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
     try:
@@ -124,38 +151,53 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
         pd_status = "PREMIUM" if current_close > equilibrium else "DISCOUNT"
 
         # ==========================================
-        # 5. الگوریتم پیشرفته پیدا کردن OB و FVG
+        # 5. پیدا کردن چندین OB و FVG (Fresh/Tested)
         # ==========================================
-        ob_zone, ob_idx, ob_type = None, None, None
-        fvg_zone, fvg_idx, fvg_type = None, None, None
+        obs = []
+        fvgs = []
 
-        # جستجو از جدیدترین کندل‌ها به سمت عقب
-        for i in range(len(df)-2, len(df)-80, -1):
-            # پیدا کردن کندل نزولی انفجاری (Displacement)
+        # پیدا کردن OBها (تا ۳ تا)
+        for i in range(len(df)-2, len(df)-100, -1):
+            if len(obs) >= 3: break
+            
+            # Bearish OB
             if df['Close'].iloc[i] < df['Open'].iloc[i] and (df['Open'].iloc[i] - df['Close'].iloc[i]) > (df['ATR'].iloc[i] * 1.2):
-                # پیدا کردن آخرین کندل صعودی قبل از این حرکت (همون OB که مدنظر تو بود)
                 for j in range(i-1, i-5, -1):
                     if df['Close'].iloc[j] > df['Open'].iloc[j]:
-                        ob_zone, ob_idx, ob_type = (df['Low'].iloc[j], df['High'].iloc[j]), j, "BEARISH"
+                        zone = (df['Low'].iloc[j], df['High'].iloc[j])
+                        # چک کردن تست شدن
+                        tested = False
+                        if df['High'].iloc[j+1:].max() >= zone[0]: tested = True
+                        obs.append({"zone": zone, "idx": j, "type": "BEARISH", "status": "Tested" if tested else "Fresh"})
                         break
-                if ob_zone: break
             
-            # پیدا کردن کندل صعودی انفجاری
+            # Bullish OB
             if df['Close'].iloc[i] > df['Open'].iloc[i] and (df['Close'].iloc[i] - df['Open'].iloc[i]) > (df['ATR'].iloc[i] * 1.2):
                 for j in range(i-1, i-5, -1):
                     if df['Close'].iloc[j] < df['Open'].iloc[j]:
-                        ob_zone, ob_idx, ob_type = (df['Low'].iloc[j], df['High'].iloc[j]), j, "BULLISH"
+                        zone = (df['Low'].iloc[j], df['High'].iloc[j])
+                        tested = False
+                        if df['Low'].iloc[j+1:].min() <= zone[1]: tested = True
+                        obs.append({"zone": zone, "idx": j, "type": "BULLISH", "status": "Tested" if tested else "Fresh"})
                         break
-                if ob_zone: break
 
-        # پیدا کردن جدیدترین FVG
-        for i in range(len(df)-2, len(df)-80, -1):
-            if df['Low'].iloc[i] > df['High'].iloc[i-2]: # Bullish FVG
-                fvg_zone, fvg_idx, fvg_type = (df['High'].iloc[i-2], df['Low'].iloc[i]), i, "BULLISH"
-                break
-            elif df['High'].iloc[i] < df['Low'].iloc[i-2]: # Bearish FVG
-                fvg_zone, fvg_idx, fvg_type = (df['High'].iloc[i], df['Low'].iloc[i-2]), i, "BEARISH"
-                break
+        # پیدا کردن FVGها (تا ۳ تا)
+        for i in range(len(df)-2, len(df)-100, -1):
+            if len(fvgs) >= 3: break
+            
+            # Bullish FVG
+            if df['Low'].iloc[i] > df['High'].iloc[i-2]:
+                zone = (df['High'].iloc[i-2], df['Low'].iloc[i])
+                tested = False
+                if df['Low'].iloc[i+1:].min() <= zone[1]: tested = True
+                fvgs.append({"zone": zone, "idx": i, "type": "BULLISH", "status": "Tested" if tested else "Fresh"})
+            
+            # Bearish FVG
+            elif df['High'].iloc[i] < df['Low'].iloc[i-2]:
+                zone = (df['High'].iloc[i], df['Low'].iloc[i-2])
+                tested = False
+                if df['High'].iloc[i+1:].max() >= zone[0]: tested = True
+                fvgs.append({"zone": zone, "idx": i, "type": "BEARISH", "status": "Tested" if tested else "Fresh"})
 
         # 6. سیستم امتیازدهی
         score = 0
@@ -163,18 +205,17 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
         
         if strategy in ["SMC", "COMBINED"]:
             if "BOS" in structure: score += 3; reasons.append("[SMC] BOS تایید شد")
-            if ob_zone: score += 2; reasons.append("[SMC] OB معتبر (Displacement) یافت شد")
+            if obs: score += 2; reasons.append(f"[SMC] {len(obs)} اردربلاک معتبر یافت شد")
             if (macro_trend == "BULLISH" and "DISCOUNT" in pd_status) or (macro_trend == "BEARISH" and "PREMIUM" in pd_status):
                 score += 2; reasons.append("[SMC] هم‌سویی با ناحیه قیمتی")
 
         if strategy in ["ICT", "COMBINED"]:
             if is_sweep: score += 2; reasons.append("[ICT] شکار نقدینگی (Sweep)")
-            if fvg_zone: score += 2; reasons.append("[ICT] FVG فعال")
+            if fvgs: score += 2; reasons.append(f"[ICT] {len(fvgs)} شکاف FVG یافت شد")
             now_utc = datetime.utcnow().time()
             if (time(7, 0) <= now_utc <= time(10, 0)) or (time(13, 30) <= now_utc <= time(16, 0)):
                 score += 1; reasons.append("[ICT] در Killzone")
 
-        # MTF Check
         mtf_warning = ""
         if htf_trend != "UNKNOWN":
             if (htf_trend == "BULLISH" and "BEARISH" in structure) or (htf_trend == "BEARISH" and "BULLISH" in structure):
@@ -197,9 +238,6 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
             entry_price = current_close
             sl_price = entry_price + (atr * 1.5)
             tp_price = entry_price - (atr * 4.5)
-
-        if entry_price and strategy != "WAIT":
-            save_signal(symbol, interval, strategy, signal, entry_price, sl_price, tp_price)
 
         tf_map = {"1m": "1 Min", "5m": "5 Min", "15m": "15 Min", "30m": "30 Min", "1h": "1 Hour", "4h": "4 Hour"}
         sym_display = symbol[:3] + "/" + symbol[3:] if len(symbol) == 6 else symbol
@@ -224,18 +262,17 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED"):
             msg += f"📊 R:R = `1 : 3.0`"
 
         return df, {
-            "msg": msg, "ob_zone": ob_zone, "ob_idx": ob_idx, "ob_type": ob_type,
-            "fvg_zone": fvg_zone, "fvg_idx": fvg_idx, "fvg_type": fvg_type,
+            "msg": msg, "obs": obs, "fvgs": fvgs,
             "bos_choch": bos_choch, "entry": entry_price, "sl": sl_price, "tp": tp_price, 
             "tf": tf_map.get(interval, interval), "symbol": symbol, "digits": digits, "eq": equilibrium,
             "ema50": df['ema50'].tail(90).values, "ema200": df['ema200'].tail(90).values,
-            "strategy": strategy
+            "strategy": strategy, "raw_signal": signal
         }, None
     except Exception as e:
         return None, None, f"❌ خطا: {str(e)}"
-        
+
 # ==========================================
-# بخش ۳: رسم چارت
+# بخش ۳: رسم چارت (تمیز با خطوط ممتد)
 # ==========================================
 def generate_chart(df, signal_data):
     try:
@@ -244,8 +281,8 @@ def generate_chart(df, signal_data):
         
         plot_data = df.tail(90).copy() 
         apds = [
-            mpf.make_addplot(signal_data['ema50'], color='#FF9800', width=1.5, label='EMA 50'),
-            mpf.make_addplot(signal_data['ema200'], color='#E91E63', width=1.5, label='EMA 200')
+            mpf.make_addplot(signal_data['ema50'], color='#FF9800', width=1.5),
+            mpf.make_addplot(signal_data['ema200'], color='#E91E63', width=1.5)
         ]
         
         fig, axes = mpf.plot(plot_data, type='candle', style=s, volume=False, addplot=apds, returnfig=True, figsize=(12, 7), scale_padding={'left': 0.5, 'right': 1.5, 'top': 1, 'bottom': 1}, xrotation=0)
@@ -253,36 +290,37 @@ def generate_chart(df, signal_data):
         ax.set_xticklabels([])
         offset, end_x = len(df) - 90, 89
 
-        # OB (فقط اگر استراتژی SMC یا COMBINED باشه)
-        if signal_data['strategy'] in ["SMC", "COMBINED"] and signal_data['ob_zone'] and signal_data['ob_idx'] is not None:
-            start_x = signal_data['ob_idx'] - offset
-            if start_x >= 0:
-                y_bot, y_top = signal_data['ob_zone']
-                ax.add_patch(patches.Rectangle((start_x, y_bot), end_x - start_x, y_top - y_bot, linewidth=2, edgecolor='#2962FF', facecolor='#2962FF', alpha=0.2, zorder=1))
-                ax.text(start_x + (end_x-start_x)/2, (y_top+y_bot)/2, f'OB ({signal_data["ob_type"]})', 
-                        fontsize=12, fontweight='bold', color='white', bbox=dict(facecolor='#2962FF', alpha=0.8, edgecolor='none'), ha='center', va='center', zorder=3)
+        # رسم OBها (بدون رنگ، فقط خط ممتد)
+        if signal_data['strategy'] in ["SMC", "COMBINED"]:
+            for ob in signal_data['obs']:
+                start_x = ob['idx'] - offset
+                if start_x >= 0:
+                    y_bot, y_top = ob['zone']
+                    color = '#2962FF' if ob['type'] == "BULLISH" else '#F44336'
+                    ax.add_patch(patches.Rectangle((start_x, y_bot), end_x - start_x, y_top - y_bot, 
+                                                   linewidth=2, edgecolor=color, facecolor='none', linestyle='-', zorder=1))
+                    ax.text(start_x + 2, (y_top+y_bot)/2, f"OB ({ob['type'][0]} - {ob['status']})", 
+                            fontsize=10, fontweight='bold', color=color, ha='left', va='center', zorder=3)
 
-        # FVG (فقط اگر استراتژی ICT یا COMBINED باشه)
-        if signal_data['strategy'] in ["ICT", "COMBINED"] and signal_data['fvg_zone'] and signal_data['fvg_idx'] is not None:
-            start_x = signal_data['fvg_idx'] - offset
-            if start_x >= 0:
-                y_bot, y_top = signal_data['fvg_zone']
-                ax.add_patch(patches.Rectangle((start_x, y_bot), end_x - start_x, y_top - y_bot, linewidth=2, edgecolor='#FFD700', facecolor='#FFD700', alpha=0.3, zorder=1))
-                ax.text(start_x + (end_x-start_x)/2, (y_top+y_bot)/2, f'FVG', 
-                        fontsize=12, fontweight='bold', color='#333', bbox=dict(facecolor='#FFD700', alpha=0.8, edgecolor='none'), ha='center', va='center', zorder=3)
+        # رسم FVGها (بدون رنگ، فقط خط ممتد)
+        if signal_data['strategy'] in ["ICT", "COMBINED"]:
+            for fvg in signal_data['fvgs']:
+                start_x = fvg['idx'] - offset
+                if start_x >= 0:
+                    y_bot, y_top = fvg['zone']
+                    ax.add_patch(patches.Rectangle((start_x, y_bot), end_x - start_x, y_top - y_bot, 
+                                                   linewidth=1.5, edgecolor='#FFD700', facecolor='none', linestyle='-', zorder=1))
+                    ax.text(start_x + 2, (y_top+y_bot)/2, f"FVG ({fvg['status']})", 
+                            fontsize=9, fontweight='bold', color='#B8860B', ha='left', va='center', zorder=3)
 
-        # BOS/CHoCH
         if signal_data['bos_choch']:
             bc = signal_data['bos_choch']
             ax.axhline(y=bc['level'], color=bc['color'], linestyle='solid', linewidth=2, zorder=2)
             ax.text(end_x, bc['level'], f' {bc["type"]} ', fontsize=12, fontweight='bold', color='white', bbox=dict(facecolor=bc['color'], alpha=0.8, edgecolor='none'), ha='right', va='bottom', zorder=3)
 
-        # EQ
         if signal_data.get('eq'):
             ax.axhline(y=signal_data['eq'], color='#9E9E9E', linestyle='-.', linewidth=1.5, zorder=2)
-            ax.text(0, signal_data['eq'], ' EQ (50%) ', fontsize=10, fontweight='bold', color='#9E9E9E', bbox=dict(facecolor='white', alpha=0.7, edgecolor='none'), ha='left', va='bottom')
 
-        # Entry/SL/TP
         if signal_data['entry']:
             ax.axhline(y=signal_data['entry'], color='#FF9800', linestyle='--', linewidth=2, zorder=2)
             ax.text(end_x, signal_data['entry'], f' ENTRY: {signal_data["entry"]:.{signal_data["digits"]}f} ', fontsize=11, fontweight='bold', color='white', bbox=dict(facecolor='#FF9800', alpha=0.9, edgecolor='none'), ha='right', va='bottom', zorder=3)
@@ -293,7 +331,6 @@ def generate_chart(df, signal_data):
             ax.axhline(y=signal_data['tp'], color='#4CAF50', linestyle='--', linewidth=2, zorder=2)
             ax.text(end_x, signal_data['tp'], f' TAKE PROFIT: {signal_data["tp"]:.{signal_data["digits"]}f} ', fontsize=11, fontweight='bold', color='white', bbox=dict(facecolor='#4CAF50', alpha=0.9, edgecolor='none'), ha='right', va='bottom', zorder=3)
 
-        ax.legend(loc='upper left', facecolor='white', edgecolor='black', labelcolor='black')
         buf = io.BytesIO()
         plt.savefig(buf, dpi=200, bbox_inches='tight', facecolor=fig.get_facecolor())
         buf.seek(0)
@@ -304,98 +341,97 @@ def generate_chart(df, signal_data):
         return None
 
 # ==========================================
-# بخش ۴: منوها و کیبوردها
+# بخش ۴: رابط کاربری و منوها
 # ==========================================
 def get_persistent_keyboard():
-    keyboard = [[KeyboardButton("🏠 منوی اصلی (Main Menu)")]]
-    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True, is_persistent=True)
+    return ReplyKeyboardMarkup([[KeyboardButton("🏠 منوی اصلی (Main Menu)")]], resize_keyboard=True, is_persistent=True)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = (
-        "👑 **به ترمینال افسانه‌ای تحلیل ICT & SMC خوش آمدید**\n\n"
-        "اینجا ترکیبی از بهترین استراتژی‌های جهان برای شکار پول هوشمند پیاده شده است. 📉📈\n"
-        "برای شروع، گزینه مورد نظر خود را انتخاب کنید:"
-    )
+    text = "👑 **ترمینال افسانه‌ای (God-Tier)**\n\nبه سیستم تحلیل و ژورنال خود خوش آمدید."
     keyboard = [
-        [InlineKeyboardButton("📊 شروع تحلیل بازار", callback_data="menu_analyze")],
-        [InlineKeyboardButton("📂 تاریخچه سیگنال‌ها (Journal)", callback_data="menu_journal")],
-        [InlineKeyboardButton("⚖️ ماشین‌حساب ریسک", callback_data="menu_risk"), InlineKeyboardButton("⚙️ تنظیمات", callback_data="menu_settings")]
+        [InlineKeyboardButton("📊 تحلیل بازار", callback_data="menu_analyze")],
+        [InlineKeyboardButton("📂 ژورنال معاملات", callback_data="menu_journal")]
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
-    
     if update.message:
         await update.message.reply_text(text, reply_markup=reply_markup, parse_mode='Markdown')
-        await update.message.reply_text("برای دسترسی سریع همیشه از دکمه زیر استفاده کنید 👇", reply_markup=get_persistent_keyboard())
+        await update.message.reply_text("👇", reply_markup=get_persistent_keyboard())
     else:
         await update.callback_query.message.edit_text(text, reply_markup=reply_markup, parse_mode='Markdown')
 
 async def show_analyze_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [
-        [InlineKeyboardButton("AUD/USD 🇦🇺", callback_data="sym_AUDUSD"), InlineKeyboardButton("XAU/USD 🥇", callback_data="sym_XAUUSD")],
-        [InlineKeyboardButton("EUR/USD 🇪🇺", callback_data="sym_EURUSD"), InlineKeyboardButton("GBP/USD 🇬🇧", callback_data="sym_GBPUSD")],
+        [InlineKeyboardButton("XAU/USD 🥇", callback_data="sym_XAUUSD"), InlineKeyboardButton("EUR/USD 🇪🇺", callback_data="sym_EURUSD")],
+        [InlineKeyboardButton("GBP/USD 🇬🇧", callback_data="sym_GBPUSD"), InlineKeyboardButton("AUD/USD 🇦🇺", callback_data="sym_AUDUSD")],
         [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_main")]
     ]
     if update.message:
-        await update.message.reply_text("💎 **جفت‌ارز مورد نظر خود را انتخاب کنید:**", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
+        await update.message.reply_text("💎 **جفت‌ارز:**", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
     else:
-        await update.callback_query.message.edit_text("💎 **جفت‌ارز مورد نظر خود را انتخاب کنید:**", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
+        await update.callback_query.message.edit_text("💎 **جفت‌ارز:**", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
 
-async def show_timeframe_menu(query, symbol):
-    keyboard = [
-        [InlineKeyboardButton("1m", callback_data=f"tf_{symbol}_1m"), InlineKeyboardButton("5m", callback_data=f"tf_{symbol}_5m"), InlineKeyboardButton("15m", callback_data=f"tf_{symbol}_15m")],
-        [InlineKeyboardButton("30m", callback_data=f"tf_{symbol}_30m"), InlineKeyboardButton("1h", callback_data=f"tf_{symbol}_1h"), InlineKeyboardButton("4h", callback_data=f"tf_{symbol}_4h")],
-        [InlineKeyboardButton("🔙 تغییر جفت‌ارز", callback_data="menu_analyze")]
-    ]
-    await query.message.edit_text(f"⏱ **تایم‌فریم مورد نظر برای {symbol} را انتخاب کنید:**", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
-
-async def show_strategy_menu(query, symbol, tf):
-    keyboard = [
-        [InlineKeyboardButton("⚡ ICT (اسکالپ و تایمینگ)", callback_data=f"strat_{symbol}_{tf}_ICT")],
-        [InlineKeyboardButton("🏛 SMC (ساختار و OB)", callback_data=f"strat_{symbol}_{tf}_SMC")],
-        [InlineKeyboardButton("👑 ترکیبی (ICT + SMC)", callback_data=f"strat_{symbol}_{tf}_COMBINED")],
-        [InlineKeyboardButton("🔙 تغییر تایم‌فریم", callback_data=f"back_tf_{symbol}")]
-    ]
-    await query.message.edit_text(f"⚙️ **استراتژی تحلیل خود را برای {symbol} ({tf}) انتخاب کنید:**", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
-
-# ==========================================
-# بخش ۵: هندلرها (دکمه‌ها و ماشین‌حساب)
-# ==========================================
 async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     data = query.data
 
-    if data == "menu_analyze":
-        await show_analyze_menu(update, context)
-    elif data == "menu_main":
-        await start(update, context)
+    if data == "menu_analyze": await show_analyze_menu(update, context)
+    elif data == "menu_main": await start(update, context)
+    
     elif data == "menu_journal":
-        rows = get_journal()
-        text = "📂 **۱۰ سیگنال اخیر شما:**\n\n"
+        wins, losses, win_rate = get_journal_stats()
+        rows = get_journal_list()
+        
+        text = f"📂 **ژورنال معاملات**\n\n🏆 برد: {wins} | ❌ باخت: {losses}\n📈 وین‌ریت: {win_rate:.1f}%\n━━━━━━━━━━━━━━\n"
+        keyboard = []
         if not rows:
-            text = "تاریخچه‌ای یافت نشد. اولین تحلیل خود را انجام دهید!"
+            text += "لیست خالی است."
         else:
             for r in rows:
-                text += f"📅 {r[0]} | {r[1]} ({r[2]})\n"
-                text += f"⚙️ {r[3]} | 🚦 {r[4]}\n"
-                if r[4] not in ["WAIT (منتظر بمانید)", "WAIT"]:
-                    text += f"📍 E:{r[5]} | SL:{r[6]} | TP:{r[7]}\n"
-                text += "➖➖➖➖➖➖\n"
-        keyboard = [[InlineKeyboardButton("🔙 بازگشت به منو", callback_data="menu_main")]]
+                status_emoji = "⏳" if r[5]=="Pending" else ("✅" if r[5]=="Win" else ("❌" if r[5]=="Loss" else "⚖️"))
+                keyboard.append([InlineKeyboardButton(f"{status_emoji} {r[1]} | {r[2]} {r[3]} ({r[4][:10]})", callback_data=f"jrnl_{r[0]}")])
+        
+        keyboard.append([InlineKeyboardButton("🔙 بازگشت", callback_data="menu_main")])
         await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
-    
-    elif data == "menu_risk":
-        context.user_data['calc_step'] = 'balance'
-        await query.message.edit_text("⚖️ **ماشین‌حساب ریسک**\n\nلطفاً **موجودی حساب** خود را به دلار وارد کنید (مثلاً `1000`):")
-    
-    elif data == "menu_settings":
-        keyboard = [[InlineKeyboardButton("🔙 بازگشت", callback_data="menu_main")]]
-        await query.message.edit_text("⚙️ **تنظیمات:**\nبه‌زودی قابلیت‌های پیشرفته اضافه می‌شود.", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
+
+    elif data.startswith("jrnl_"):
+        j_id = int(data.split("_")[1])
+        item = get_journal_item(j_id)
+        if not item:
+            await query.message.edit_text("❌ یافت نشد.")
+            return
+        
+        text = f"📝 **جزئیات سیگنال #{j_id}**\n\n"
+        text += f"💎 {item[2]} | {item[3]} | {item[4]}\n"
+        text += f"🚦 سیگنال: {item[5]}\n"
+        if item[5] != "WAIT (منتظر بمانید)":
+            text += f"📍 Entry: {item[6]} | SL: {item[7]} | TP: {item[8]}\n"
+        text += f"📊 وضعیت: {item[9]}\n"
+        text += f"📝 یادداشت: {item[10] if item[10] else 'ندارد'}\n"
+        
+        keyboard = [
+            [InlineKeyboardButton("✅ برد", callback_data=f"jstat_{j_id}_Win"), InlineKeyboardButton("❌ باخت", callback_data=f"jstat_{j_id}_Loss")],
+            [InlineKeyboardButton("⚖️ سر به سر", callback_data=f"jstat_{j_id}_BE"), InlineKeyboardButton("📝 افزودن یادداشت", callback_data=f"jnote_{j_id}")],
+            [InlineKeyboardButton("🔙 بازگشت به ژورنال", callback_data="menu_journal")]
+        ]
+        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
+
+    elif data.startswith("jstat_"):
+        parts = data.split("_")
+        j_id, status = int(parts[1]), parts[2]
+        item = get_journal_item(j_id)
+        update_journal_item(j_id, status, item[10])
+        await query.answer(f"وضعیت به {status} تغییر کرد.")
+        await menu_handler(update, context)
+
+    elif data.startswith("jnote_"):
+        j_id = int(data.split("_")[1])
+        context.user_data['note_j_id'] = j_id
+        await query.message.edit_text("📝 لطفاً یادداشت خود را برای این سیگنال تایپ کرده و بفرستید:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 انصراف", callback_data=f"jrnl_{j_id}")]]))
 
     elif data.startswith("sym_"):
-        symbol = data.replace("sym_", "")
-        context.user_data['symbol'] = symbol
-        await show_timeframe_menu(query, symbol)
+        context.user_data['symbol'] = data.replace("sym_", "")
+        await show_timeframe_menu(query, context.user_data['symbol'])
 
     elif data.startswith("tf_"):
         parts = data.split("_")
@@ -407,7 +443,7 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts = data.split("_")
         symbol, tf, strategy = parts[1], parts[2], parts[3]
         
-        await query.message.edit_text(f"⏳ در حال اسکن {symbol} در {tf} با موتور {strategy}...")
+        await query.message.edit_text(f"⏳ در حال تحلیل {symbol} در {tf}...")
         df, signal_data, error = analyze_market(symbol=symbol, interval=tf, strategy=strategy)
         
         if error:
@@ -417,76 +453,73 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text(signal_data['msg'], parse_mode='Markdown')
         chart_buf = generate_chart(df, signal_data)
         if chart_buf:
-            await query.message.reply_photo(photo=chart_buf, caption=f"📈 **{symbol} - {signal_data['tf']} - {strategy}**")
+            await query.message.reply_photo(photo=chart_buf)
+        
+        # ذخیره داده‌های سیگنال برای ثبت در ژورنال
+        context.user_data['last_signal'] = {
+            "symbol": symbol, "tf": tf, "strategy": strategy, "signal": signal_data['raw_signal'],
+            "entry": signal_data['entry'], "sl": signal_data['sl'], "tp": signal_data['tp']
+        }
         
         quick_keyboard = [
-            [InlineKeyboardButton("🔄 تحلیل مجدد", callback_data=f"strat_{symbol}_{tf}_{strategy}"), InlineKeyboardButton("💱 تغییر جفت‌ارز", callback_data="menu_analyze")],
-            [InlineKeyboardButton("🏠 منوی اصلی", callback_data="menu_main")]
+            [InlineKeyboardButton("📝 ثبت در ژورنال", callback_data="save_jrnl")],
+            [InlineKeyboardButton("⏱ تغییر تایم‌فریم", callback_data=f"back_tf_{symbol}"), InlineKeyboardButton("💱 تغییر جفت‌ارز", callback_data="menu_analyze")],
+            [InlineKeyboardButton("🔄 تحلیل مجدد", callback_data=f"strat_{symbol}_{tf}_{strategy}"), InlineKeyboardButton("🏠 منوی اصلی", callback_data="menu_main")]
         ]
-        await query.message.reply_text("🔄 **عملیات بعدی را انتخاب کنید:**", reply_markup=InlineKeyboardMarkup(quick_keyboard))
+        await query.message.reply_text("🔄 **عملیات بعدی:**", reply_markup=InlineKeyboardMarkup(quick_keyboard))
         await query.delete_message()
 
-    elif data.startswith("back_tf_"):
-        symbol = data.replace("back_tf_", "")
-        await show_timeframe_menu(query, symbol)
+    elif data == "save_jrnl":
+        sig = context.user_data.get('last_signal')
+        if sig:
+            j_id = save_to_journal(sig['symbol'], sig['tf'], sig['strategy'], sig['signal'], sig['entry'], sig['sl'], sig['tp'])
+            await query.answer(f"✅ سیگنال با شماره #{j_id} در ژورنال ثبت شد.")
+        else:
+            await query.answer("❌ خطا: سیگنالی یافت نشد.")
 
-# هندلر متن‌ها (برای ماشین‌حساب و دکمه منوی اصلی)
+    elif data.startswith("back_tf_"):
+        await show_timeframe_menu(query, data.replace("back_tf_", ""))
+
+async def show_timeframe_menu(query, symbol):
+    keyboard = [
+        [InlineKeyboardButton("1m", callback_data=f"tf_{symbol}_1m"), InlineKeyboardButton("5m", callback_data=f"tf_{symbol}_5m"), InlineKeyboardButton("15m", callback_data=f"tf_{symbol}_15m")],
+        [InlineKeyboardButton("30m", callback_data=f"tf_{symbol}_30m"), InlineKeyboardButton("1h", callback_data=f"tf_{symbol}_1h"), InlineKeyboardButton("4h", callback_data=f"tf_{symbol}_4h")],
+        [InlineKeyboardButton("🔙 تغییر جفت‌ارز", callback_data="menu_analyze")]
+    ]
+    await query.message.edit_text(f"⏱ **تایم‌فریم برای {symbol}:**", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
+
+async def show_strategy_menu(query, symbol, tf):
+    keyboard = [
+        [InlineKeyboardButton("⚡ ICT", callback_data=f"strat_{symbol}_{tf}_ICT"), InlineKeyboardButton("🏛 SMC", callback_data=f"strat_{symbol}_{tf}_SMC")],
+        [InlineKeyboardButton("👑 ترکیبی", callback_data=f"strat_{symbol}_{tf}_COMBINED")],
+        [InlineKeyboardButton("🔙 تغییر تایم‌فریم", callback_data=f"back_tf_{symbol}")]
+    ]
+    await query.message.edit_text(f"⚙️ **استراتژی برای {symbol} ({tf}):**", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
     if text == "🏠 منوی اصلی (Main Menu)":
         await start(update, context)
         return
 
-    step = context.user_data.get('calc_step')
-    if step:
-        try:
-            if step == 'balance':
-                context.user_data['balance'] = float(text.replace('$', '').replace(',', ''))
-                context.user_data['calc_step'] = 'risk'
-                await update.message.reply_text("✅ موجودی ثبت شد.\n\nلطفاً **درصد ریسک** خود را وارد کنید (مثلاً `1` برای ۱٪):")
-            elif step == 'risk':
-                context.user_data['risk'] = float(text.replace('%', ''))
-                context.user_data['calc_step'] = 'sl'
-                await update.message.reply_text("✅ ریسک ثبت شد.\n\nلطفاً **حد ضرر (SL)** خود را به **پیپ** وارد کنید (مثلاً `20`):")
-            elif step == 'sl':
-                sl_pips = float(text)
-                balance = context.user_data['balance']
-                risk = context.user_data['risk']
-                
-                # محاسبه لات (فرمول استاندارد برای جفت‌ارزها: 1 Lot = $10 per pip)
-                risk_amount = balance * (risk / 100)
-                lot_size = risk_amount / (sl_pips * 10)
-                
-                msg = f"🧮 **نتیجه محاسبه:**\n\n"
-                msg += f"💵 سرمایه: `${balance}`\n"
-                msg += f"⚠️ ریسک: `{risk}%` (معادل `${risk_amount:.2f}`)\n"
-                msg += f"🛑 حد ضرر: `{sl_pips} Pip`\n"
-                msg += f"━━━━━━━━━━━━━━━━\n"
-                msg += f"📊 **حجم پیشنهادی برای ورود:** `{lot_size:.2f} Lot`\n\n"
-                msg += f"_(برای طلا و شاخص‌ها محاسبه پیپ متفاوت است، این محاسبه برای جفت‌ارزهای فارکس است)_"
-                
-                keyboard = [[InlineKeyboardButton("🔙 بازگشت به منو", callback_data="menu_main")]]
-                await update.message.reply_text(msg, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
-                context.user_data['calc_step'] = None
-        except ValueError:
-            await update.message.reply_text("❌ لطفاً فقط عدد وارد کنید (بدون حروف).")
-            return
-
-    elif "سیگنال" in text.lower() or "signal" in text.lower() or "تحلیل" in text.lower():
-        await show_analyze_menu(update, context)
+    if context.user_data.get('note_j_id'):
+        j_id = context.user_data['note_j_id']
+        item = get_journal_item(j_id)
+        update_journal_item(j_id, item[9], text)
+        context.user_data['note_j_id'] = None
+        
+        keyboard = [[InlineKeyboardButton("🔙 بازگشت به ژورنال", callback_data=f"jrnl_{j_id}")]]
+        await update.message.reply_text("✅ یادداشت ذخیره شد.", reply_markup=InlineKeyboardMarkup(keyboard))
 
 def main():
-    if not TELEGRAM_BOT_TOKEN:
-        return
+    if not TELEGRAM_BOT_TOKEN: return
     init_db()
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
-    
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("analyze", show_analyze_menu))
     app.add_handler(CallbackQueryHandler(menu_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-    
-    print("✅ God-Tier Terminal is running...")
+    print("✅ Terminal is running...")
     app.run_polling()
 
 if __name__ == "__main__":
