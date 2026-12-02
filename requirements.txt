@@ -3,5 +3,6 @@ python-telegram-bot[job-queue]
 pandas
 numpy
 mplfinance
+requests
 pytz
 six
