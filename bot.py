@@ -74,7 +74,7 @@ def get_economic_calendar():
         return f"⚠️ خطا در دریافت تقویم: {str(e)}"
 
 # ==========================================
-# بخش ۳: موتور تحلیل (شامل استراتژی پراپ)
+# بخش ۳: موتور تحلیل (اصلاح منطق OB و FVG)
 # ==========================================
 def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=0):
     try:
@@ -101,7 +101,7 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
         current_close = df['Close'].iloc[-1]
         digits = 2 if "XAU" in symbol else 5
 
-        # 1. روند و ATR (بدون EMA، فقط برای تعیین جهت)
+        # 1. روند و ATR
         df['ema50'] = df['Close'].ewm(span=50, adjust=False).mean()
         df['ema200'] = df['Close'].ewm(span=200, adjust=False).mean()
         macro_trend = "BULLISH" if df['ema50'].iloc[-1] > df['ema200'].iloc[-1] else "BEARISH"
@@ -126,7 +126,7 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
                             dxy_warning = "⚠️ هشدار DXY: شاخص دلار در حال ریزش است، فروش ریسک دارد!"
             except: pass
 
-        # 3. ساختار و EQH/EQL
+        # 3. ساختار (BOS/CHoCH) و EQH/EQL
         recent_high = df['High'].tail(30).max()
         recent_low = df['Low'].tail(30).min()
         structure = "RANGING"
@@ -154,22 +154,26 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
                 eq_levels.append({"type": "EQL", "level": lows[i], "start_idx": i, "end_idx": len(lows)-1})
                 break
 
-        # 4. OB و FVG (با حذف Invalidated)
+        # 4. OB و FVG (اصلاح کامل منطق)
         obs, fvgs = [], []
-        for i in range(len(df)-2, len(df)-100, -1):
-            if len(obs) >= 4: break
+        
+        # جستجو در 200 کندل گذشته
+        for i in range(len(df)-2, len(df)-200, -1):
+            if len(obs) >= 5: break
             # Bearish OB
-            if df['Close'].iloc[i] < df['Open'].iloc[i] and (df['Open'].iloc[i] - df['Close'].iloc[i]) > (df['ATR'].iloc[i] * 1.5):
+            if df['Close'].iloc[i] < df['Open'].iloc[i] and (df['Open'].iloc[i] - df['Close'].iloc[i]) > (df['ATR'].iloc[i] * 1.2):
                 for j in range(i-1, i-4, -1):
                     if df['Close'].iloc[j] > df['Open'].iloc[j]:
                         zone = (df['Low'].iloc[j], df['High'].iloc[j])
+                        # چک کردن اینکه قیمت با بادی کندل ازش رد شده یا نه
                         invalidated = any(df['Close'].iloc[k] > zone[1] for k in range(j+1, len(df)))
                         if not invalidated:
+                            # چک کردن اینکه آیا قیمت بهش برخورد کرده (بادی) یا نه
                             tested = any((min(df['Open'].iloc[k], df['Close'].iloc[k]) <= zone[1] and max(df['Open'].iloc[k], df['Close'].iloc[k]) >= zone[0]) for k in range(j+1, len(df)))
                             obs.append({"zone": zone, "idx": j, "type": "Bearish", "status": "Tested" if tested else "Fresh"})
                         break
             # Bullish OB
-            if df['Close'].iloc[i] > df['Open'].iloc[i] and (df['Close'].iloc[i] - df['Open'].iloc[i]) > (df['ATR'].iloc[i] * 1.5):
+            if df['Close'].iloc[i] > df['Open'].iloc[i] and (df['Close'].iloc[i] - df['Open'].iloc[i]) > (df['ATR'].iloc[i] * 1.2):
                 for j in range(i-1, i-4, -1):
                     if df['Close'].iloc[j] < df['Open'].iloc[j]:
                         zone = (df['Low'].iloc[j], df['High'].iloc[j])
@@ -179,8 +183,8 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
                             obs.append({"zone": zone, "idx": j, "type": "Bullish", "status": "Tested" if tested else "Fresh"})
                         break
                         
-        for i in range(len(df)-2, len(df)-100, -1):
-            if len(fvgs) >= 4: break
+        for i in range(len(df)-2, len(df)-200, -1):
+            if len(fvgs) >= 5: break
             if df['Low'].iloc[i] > df['High'].iloc[i-2]:
                 zone = (df['High'].iloc[i-2], df['Low'].iloc[i])
                 invalidated = any(df['Close'].iloc[k] < zone[0] for k in range(i+1, len(df)))
@@ -194,32 +198,11 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
                     tested = any(max(df['High'].iloc[k], df['Close'].iloc[k]) >= zone[0] for k in range(i+1, len(df)))
                     fvgs.append({"zone": zone, "idx": i, "type": "Bearish", "status": "Tested" if tested else "Fresh"})
 
-        obs = sorted(obs, key=lambda x: x['status'] != "Fresh")[:2]
-        fvgs = sorted(fvgs, key=lambda x: x['status'] != "Fresh")[:2]
+        # مرتب‌سازی: اولویت با Fresh ها
+        obs = sorted(obs, key=lambda x: x['status'] != "Fresh")[:3]
+        fvgs = sorted(fvgs, key=lambda x: x['status'] != "Fresh")[:3]
 
-        # 5. منطق اختصاصی پراپ (Asian Range + VWAP)
-        prop_setup = False
-        prop_reason = ""
-        if strategy == "PROP":
-            today = df.index[-1].date()
-            asian_data = df[(df.index.date == today) & (df.index.hour < 7)]
-            if len(asian_data) > 0:
-                asian_high = asian_data['High'].max()
-                asian_low = asian_data['Low'].min()
-                # شکار نقدینگی رنج آسیا
-                if current_close > asian_high and macro_trend == "BULLISH":
-                    prop_setup = True; prop_reason = "Sweep بالای رنج آسیا + روند 4H صعودی"
-                elif current_close < asian_low and macro_trend == "BEARISH":
-                    prop_setup = True; prop_reason = "Sweep زیر رنج آسیا + روند 4H نزولی"
-
-            # محاسبه VWAP
-            typical_price = (df['High'] + df['Low'] + df['Close']) / 3
-            if 'Volume' in df.columns and df['Volume'].sum() > 0:
-                vwap = (typical_price * df['Volume']).rolling(50).sum() / df['Volume'].rolling(50).sum()
-                if prop_setup and abs(current_close - vwap.iloc[-1]) < (atr * 0.5):
-                    prop_reason += " + تاییدیه VWAP"
-
-        # 6. امتیازدهی
+        # 5. امتیازدهی
         score = 0
         reasons = []
         if strategy in ["SMC", "COMBINED"]:
@@ -233,14 +216,9 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
             if eq_levels: score += 1; reasons.append(f"[ICT] نقدینگی {eq_levels[0]['type']}")
             if (time(7, 0) <= datetime.utcnow().time() <= time(10, 0)): score += 1; reasons.append("[ICT] London Killzone")
 
-        if strategy == "PROP":
-            if prop_setup: score += 6; reasons.append(f"[PROP] {prop_reason}")
-            if any(o['status']=="Fresh" for o in obs): score += 2; reasons.append("[PROP] ورود از OB")
-            if macro_trend == "BULLISH": reasons.append("هم‌سویی با 4h")
-
-        # 7. سیگنال و اهداف
+        # 6. سیگنال
         signal, entry, sl, tp1, tp2, tp3 = "WAIT (منتظر بمانید)", None, None, None, None, None
-        if score >= 6 or (strategy == "PROP" and score >= 7):
+        if score >= 6:
             if "BULLISH" in structure and macro_trend == "BULLISH":
                 signal = "BUY (خرید)"
                 entry = current_close
@@ -260,6 +238,7 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
             "signal": signal, "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3, 
             "obs": obs, "fvgs": fvgs, "bos": bos_choch, "trend": macro_trend, "eq_levels": eq_levels,
             "score": score, "reasons": reasons, "digits": digits, "dxy_warning": dxy_warning,
+            "ema50": df['ema50'].tail(90).values, "ema200": df['ema200'].tail(90).values,
             "strategy": strategy, "symbol": symbol, "tf": interval
         }, None
     except Exception as e:
@@ -409,6 +388,31 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.callback_query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
 
+# نمایش منوی تنظیمات (اصلاح شده)
+async def show_settings(query, user_id):
+    st = get_user_settings(user_id)
+    
+    scan_status = 'روشن 🟢' if st['auto_scan'] else 'خاموش 🔴'
+    dxy_status = 'روشن 🟢' if st['dxy_filter'] else 'خاموش 🔴'
+    
+    text = "⚙️ **تنظیمات ربات**\n\n"
+    text += f"🔔 اسکنر خودکار: {scan_status}\n"
+    text += f"⏱ بازه اسکن: {st['scan_interval']} دقیقه\n"
+    text += f"⏳ تایم‌فریم اسکن: {st['scan_tf']}\n"
+    text += f"💵 فیلتر DXY: {dxy_status}\n"
+    
+    kb = [
+        [InlineKeyboardButton(f"تغییر اسکنر به: {'خاموش' if st['auto_scan'] else 'روشن'}", callback_data="tog_scan")],
+        [InlineKeyboardButton(f"تغییر فیلتر DXY به: {'خاموش' if st['dxy_filter'] else 'روشن'}", callback_data="tog_dxy")],
+        [InlineKeyboardButton("تنظیم بازه اسکن", callback_data="set_int")],
+        [InlineKeyboardButton("تنظیم تایم‌فریم اسکن", callback_data="set_tf")],
+        [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_main")]
+    ]
+    try:
+        await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
+    except:
+        pass
+
 async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if query: await query.answer()
@@ -521,42 +525,49 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.edit_text("📷 Please send the chart photo:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="menu_journal")]]))
 
     elif data == "menu_settings":
-        st = get_user_settings(user_id)
-        text = "⚙️ **تنظیمات ربات**\n\n"
-        text += f"🔔 اسکنر خودکار: {'روشن 🟢' if st['auto_scan'] else 'خاموش 🔴'}\n"
-        text += f"⏱ بازه اسکن: {st['scan_interval']} دقیقه\n"
-        text += f"⏳ تایم‌فریم اسکن: {st['scan_tf']}\n"
-        text += f"💵 فیلتر DXY: {'روشن 🟢' if st['dxy_filter'] else 'خاموش 🔴'}\n"
-        
-        kb = [
-            [InlineKeyboardButton(f"تغییر اسکنر به: {'خاموش' if st['auto_scan'] else 'روشن'}", callback_data="tog_scan")],
-            [InlineKeyboardButton(f"تغییر فیلتر DXY به: {'خاموش' if st['dxy_filter'] else 'روشن'}", callback_data="tog_dxy")],
-            [InlineKeyboardButton("تنظیم بازه اسکن (15/30/60)", callback_data="set_int")],
-            [InlineKeyboardButton("تنظیم تایم‌فریم (15m/1h/4h)", callback_data="set_tf")],
-            [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_main")]
-        ]
-        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
+        await show_settings(query, user_id)
 
     elif data == "tog_scan":
         st = get_user_settings(user_id)
         update_user_setting(user_id, 'auto_scan', 0 if st['auto_scan'] else 1)
-        await menu_handler(update, context)
+        await show_settings(query, user_id)
+
     elif data == "tog_dxy":
         st = get_user_settings(user_id)
         update_user_setting(user_id, 'dxy_filter', 0 if st['dxy_filter'] else 1)
-        await menu_handler(update, context)
+        await show_settings(query, user_id)
+
     elif data == "set_int":
-        kb = [[InlineKeyboardButton("15 دقیقه", callback_data="int_15"), InlineKeyboardButton("30 دقیقه", callback_data="int_30"), InlineKeyboardButton("60 دقیقه", callback_data="int_60")], [InlineKeyboardButton("بازگشت", callback_data="menu_settings")]]
+        st = get_user_settings(user_id)
+        i_15 = "✅ 15 دقیقه" if st['scan_interval'] == 15 else "15 دقیقه"
+        i_30 = "✅ 30 دقیقه" if st['scan_interval'] == 30 else "30 دقیقه"
+        i_60 = "✅ 60 دقیقه" if st['scan_interval'] == 60 else "60 دقیقه"
+        
+        kb = [
+            [InlineKeyboardButton(i_15, callback_data="int_15"), InlineKeyboardButton(i_30, callback_data="int_30"), InlineKeyboardButton(i_60, callback_data="int_60")], 
+            [InlineKeyboardButton("🔙 بازگشت به تنظیمات", callback_data="menu_settings")]
+        ]
         await query.message.edit_text("⏱ بازه زمانی اسکن را انتخاب کنید:", reply_markup=InlineKeyboardMarkup(kb))
+        
     elif data.startswith("int_"):
         update_user_setting(user_id, 'scan_interval', int(data.split("_")[1]))
-        await menu_handler(update, context)
+        await show_settings(query, user_id) # برگشت خودکار
+
     elif data == "set_tf":
-        kb = [[InlineKeyboardButton("15m", callback_data="stf_15m"), InlineKeyboardButton("1h", callback_data="stf_1h"), InlineKeyboardButton("4h", callback_data="stf_4h")], [InlineKeyboardButton("بازگشت", callback_data="menu_settings")]]
+        st = get_user_settings(user_id)
+        t_15 = "✅ 15m" if st['scan_tf'] == '15m' else "15m"
+        t_1h = "✅ 1h" if st['scan_tf'] == '1h' else "1h"
+        t_4h = "✅ 4h" if st['scan_tf'] == '4h' else "4h"
+        
+        kb = [
+            [InlineKeyboardButton(t_15, callback_data="stf_15m"), InlineKeyboardButton(t_1h, callback_data="stf_1h"), InlineKeyboardButton(t_4h, callback_data="stf_4h")], 
+            [InlineKeyboardButton("🔙 بازگشت به تنظیمات", callback_data="menu_settings")]
+        ]
         await query.message.edit_text("⏳ تایم‌فریم اسکن را انتخاب کنید:", reply_markup=InlineKeyboardMarkup(kb))
+
     elif data.startswith("stf_"):
         update_user_setting(user_id, 'scan_tf', data.split("_")[1])
-        await menu_handler(update, context)
+        await show_settings(query, user_id) # برگشت خودکار
 
     elif data.startswith("sym_"):
         context.user_data['symbol'] = data.replace("sym_", "")
