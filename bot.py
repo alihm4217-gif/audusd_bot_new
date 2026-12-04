@@ -110,7 +110,6 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
         df['ATR'] = df['TR'].rolling(window=14).mean()
         atr = df['ATR'].iloc[-1]
         
-        # حداقل فاصله برای حد ضرر (برای جلوگیری از TP های الکی)
         min_dist = 10.0 if "XAU" in symbol else 0.0020
 
         dxy_warning = ""
@@ -340,7 +339,7 @@ def generate_trade_chart(df, trade):
         return None
 
 # ==========================================
-# بخش ۵: بک‌تست (با محاسبه سرمایه و ریسک)
+# بخش ۵: بک‌تست
 # ==========================================
 def calc_pips(symbol, entry, exit_price):
     diff = abs(entry - exit_price)
@@ -421,7 +420,7 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
             else:
                 continue
 
-            future = df.iloc[i+1:i+300] # بررسی 300 کندل آینده
+            future = df.iloc[i+1:i+300]
             outcome = "None"
             pips = 0.0
             exit_price = 0
@@ -471,7 +470,6 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                         break
 
             if outcome != "None":
-                # محاسبه لات و سود دلاری
                 sl_pips = calc_pips(symbol, entry, sl)
                 risk_amount = current_balance * (risk_pct / 100)
                 lot = risk_amount / (sl_pips * 10) if sl_pips > 0 else 0
@@ -537,7 +535,7 @@ def generate_message(sd):
     return msg
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data['state'] = None # ریست کردن حالت
+    context.user_data['state'] = None
     text = "👑 **ترمینال افسانه‌ای (God-Tier)**\n\nبه سیستم تحلیل و ژورنال خود خوش آمدید."
     keyboard = [
         [InlineKeyboardButton("📊 تحلیل بازار", callback_data="menu_analyze")],
@@ -560,7 +558,7 @@ async def show_bt_details(query, context, page):
         
     trades = bt_data['trades']
     df = bt_data['df']
-    per_page = 3 # برای اینکه عکس‌ها با متن قاطی نشن، 3 تا 3 تا می‌فرستیم
+    per_page = 3
     start_idx = page * per_page
     end_idx = min(start_idx + per_page, len(trades))
     
@@ -593,7 +591,6 @@ async def show_bt_details(query, context, page):
     try:
         await query.message.edit_text(msg, reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
         
-        # ارسال تک‌تک عکس‌های چارت برای این صفحه
         for i in range(start_idx, end_idx):
             t = trades[i]
             chart_buf = generate_trade_chart(df, t)
@@ -631,7 +628,6 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data if query else ""
     user_id = update.effective_user.id
     
-    # ریست کردن استیت در منوها (مگر اینکه در حال بک‌تست باشیم)
     if not data.startswith("bt") and not data.startswith("calc"):
         if context.user_data.get('state') and not context.user_data['state'].startswith('bt') and not context.user_data['state'].startswith('calc'):
             context.user_data['state'] = None
@@ -876,7 +872,87 @@ async def show_strategy_menu(query, symbol, tf):
     await query.message.edit_text(f"⚙️ **استراتژی برای {symbol} ({tf}):**", reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
 
 # ==========================================
-# بخش ۷: هندلر متن‌ها (State Machine)
+# بخش ۷: سیستم‌های خودکار (این بخش در کد قبلی جا افتاده بود)
+# ==========================================
+async def auto_scanner_job(context: ContextTypes.DEFAULT_TYPE):
+    conn = sqlite3.connect('bot_data.db')
+    c = conn.cursor()
+    c.execute("SELECT user_id, scan_tf FROM users WHERE auto_scan=1")
+    users = c.fetchall()
+    conn.close()
+
+    for user_id, tf in users:
+        for sym in ["XAUUSD", "EURUSD", "GBPUSD", "AUDUSD"]:
+            _, sd, _ = analyze_market(sym, tf, "COMBINED", user_id)
+            if sd and sd['score'] >= 8:
+                msg = f"🚨 **AUTO SCAN ALERT** 🚨\n\n" + generate_message(sd)
+                conn2 = sqlite3.connect('bot_data.db')
+                c2 = conn2.cursor()
+                c2.execute("INSERT INTO journal (user_id, date, symbol, tf, strategy, signal, entry, sl, tp1, tp2, tp3, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                          (user_id, datetime.now().strftime("%Y-%m-%d %H:%M"), sd['symbol'], sd['tf'], sd['strategy'], sd['signal'], sd['entry'], sd['sl'], sd['tp1'], sd['tp2'], sd['tp3'], "Pending"))
+                conn2.commit(); conn2.close()
+                try: await context.bot.send_message(chat_id=user_id, text=msg + "\n\n✅ **این سیگنال به صورت خودکار در ژورنال ثبت شد.**", parse_mode='Markdown')
+                except: pass
+
+async def live_tracker_job(context: ContextTypes.DEFAULT_TYPE):
+    conn = sqlite3.connect('bot_data.db')
+    c = conn.cursor()
+    c.execute("SELECT id, user_id, symbol, signal, entry, sl, tp1, tp2, tp3 FROM journal WHERE status='Pending'")
+    trades = c.fetchall()
+    
+    for t in trades:
+        j_id, user_id, sym, sig, entry, sl, tp1, tp2, tp3 = t
+        try:
+            raw = bq.ohlc(sym, interval="1m", limit=5)
+            if not raw: continue
+            df = pd.DataFrame(raw)
+            df.columns = [c.lower() for c in df.columns]
+            high, low = df['high'].max(), df['low'].min()
+            
+            hit_tp, hit_sl = False, False
+            if "BUY" in sig:
+                if high >= tp3: hit_tp = "TP3"
+                elif high >= tp2: hit_tp = "TP2"
+                elif high >= tp1: hit_tp = "TP1"
+                if low <= sl: hit_sl = True
+            elif "SELL" in sig:
+                if low <= tp3: hit_tp = "TP3"
+                elif low <= tp2: hit_tp = "TP2"
+                elif low <= tp1: hit_tp = "TP1"
+                if high >= sl: hit_sl = True
+                
+            if hit_tp:
+                status = f"Win ({hit_tp})"
+                conn.execute("UPDATE journal SET status=? WHERE id=?", (status, j_id))
+                conn.commit()
+                msg = f"🎯 **{sym} - {hit_tp} Hit!**\n\n"
+                if hit_tp == "TP1": msg += "💡 **نکته حرفه‌ای:** همین الان SL رو بیار روی نقطه ورود تا بدون ریسک بشی!"
+                await context.bot.send_message(chat_id=user_id, text=msg)
+            elif hit_sl:
+                conn.execute("UPDATE journal SET status='Loss' WHERE id=?", (j_id,))
+                conn.commit()
+                await context.bot.send_message(chat_id=user_id, text=f"❌ **{sym} - Stop Loss Hit!**")
+        except: pass
+    conn.close()
+
+async def daily_report_job(context: ContextTypes.DEFAULT_TYPE):
+    conn = sqlite3.connect('bot_data.db')
+    c = conn.cursor()
+    c.execute("SELECT user_id FROM users")
+    users = c.fetchall()
+    for u in users:
+        uid = u[0]
+        today = datetime.now().strftime("%Y-%m-%d")
+        c.execute("SELECT COUNT(*), SUM(CASE WHEN status LIKE 'Win%' THEN 1 ELSE 0 END) FROM journal WHERE user_id=? AND date LIKE ?", (uid, f"{today}%"))
+        total, wins = c.fetchone()
+        if total and total > 0:
+            msg = f"🌙 **Daily Report**\n\n📊 Trades today: {total}\n✅ Wins: {wins}\n📈 Win Rate: {(wins/total*100):.0f}%"
+            try: await context.bot.send_message(chat_id=uid, text=msg)
+            except: pass
+    conn.close()
+
+# ==========================================
+# بخش ۸: هندلر متن‌ها (State Machine)
 # ==========================================
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
@@ -886,7 +962,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await start(update, context)
         return
 
-    # مدیریت استیت‌های ماشین حساب
     if state == 'calc_balance':
         try:
             context.user_data['calc_bal'] = float(text.replace('$', '').replace(',', ''))
@@ -923,7 +998,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except:
             await update.message.reply_text("❌ لطفاً فقط عدد وارد کنید (مثلاً 20).")
 
-    # مدیریت استیت‌های بک‌تست
     elif state == 'bt_balance':
         try:
             context.user_data['bt_init_bal'] = float(text.replace('$', '').replace(',', ''))
@@ -961,7 +1035,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except:
             await update.message.reply_text("❌ لطفاً فقط عدد وارد کنید (مثلاً 1).")
 
-    # مدیریت یادداشت‌های ژورنال
     elif context.user_data.get('note_j_id'):
         j_id = context.user_data['note_j_id']
         conn = sqlite3.connect('bot_data.db')
@@ -970,9 +1043,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data['note_j_id'] = None
         await update.message.reply_text("✅ Note saved!", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data=f"jrnl_{j_id}")]]))
 
-# ==========================================
-# بخش ۸: راه‌اندازی
-# ==========================================
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.user_data.get('photo_j_id'):
         j_id = context.user_data['photo_j_id']
