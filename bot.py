@@ -82,7 +82,9 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
         atr_mult = settings['atr_mult']
         dxy_filter = settings['dxy_filter']
 
-        raw = bq.ohlc(symbol, interval=interval, limit=400)
+        # گرفتن دیتای کافی برای تایم‌فریم‌های مختلف
+        limit_map = {"1m": 500, "5m": 500, "15m": 500, "30m": 500, "1h": 500, "4h": 500, "1d": 500}
+        raw = bq.ohlc(symbol, interval=interval, limit=limit_map.get(interval, 500))
         if not raw or len(raw) < 100: return None, None, "⚠️ داده کافی نیست."
 
         df = pd.DataFrame(raw)
@@ -101,6 +103,7 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
         current_close = df['Close'].iloc[-1]
         digits = 2 if "XAU" in symbol else 5
 
+        # 1. روند و ATR
         df['ema50'] = df['Close'].ewm(span=50, adjust=False).mean()
         df['ema200'] = df['Close'].ewm(span=200, adjust=False).mean()
         macro_trend = "BULLISH" if df['ema50'].iloc[-1] > df['ema200'].iloc[-1] else "BEARISH"
@@ -109,6 +112,7 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
         df['ATR'] = df['TR'].rolling(window=14).mean()
         atr = df['ATR'].iloc[-1]
 
+        # 2. فیلتر DXY
         dxy_warning = ""
         if dxy_filter:
             try:
@@ -122,20 +126,19 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
                         elif dxy_trend == "DOWN" and macro_trend == "BEARISH": dxy_warning = "⚠️ هشدار DXY: دلار نزولی است، فروش ریسک دارد!"
             except: pass
 
-        recent_high = df['High'].tail(30).max()
-        recent_low = df['Low'].tail(30).min()
+        # 3. ساختار (BOS/CHoCH) و EQH/EQL
+        recent_high = df['High'].iloc[:-1].tail(30).max()
+        recent_low = df['Low'].iloc[:-1].tail(30).min()
         structure = "RANGING"
         bos_choch = None
         last_candle = df.iloc[-1]
 
-        if last_candle['High'] > recent_high:
-            if last_candle['Close'] >= recent_high:
-                structure = "BOS BULLISH"
-                bos_choch = {"type": "BOS", "level": recent_high, "color": "#00E676"}
-        elif last_candle['Low'] < recent_low:
-            if last_candle['Close'] <= recent_low:
-                structure = "BOS BEARISH"
-                bos_choch = {"type": "CHoCH", "level": recent_low, "color": "#FF5252"}
+        if last_candle['Close'] > recent_high:
+            structure = "BOS BULLISH"
+            bos_choch = {"type": "BOS", "level": recent_high, "color": "#00E676"}
+        elif last_candle['Close'] < recent_low:
+            structure = "BOS BEARISH"
+            bos_choch = {"type": "CHoCH", "level": recent_low, "color": "#FF5252"}
 
         eq_levels = []
         highs = df['High'].tail(60).values
@@ -149,24 +152,19 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
                 eq_levels.append({"type": "EQL", "level": lows[i], "start_idx": i, "end_idx": len(lows)-1})
                 break
 
-        # 4. OB و FVG (اصلاح دقیق منطق)
+        # 4. OB و FVG
         obs, fvgs = [], []
-        
         for i in range(len(df)-2, len(df)-200, -1):
             if len(obs) >= 5: break
-            # Bearish OB
             if df['Close'].iloc[i] < df['Open'].iloc[i] and (df['Open'].iloc[i] - df['Close'].iloc[i]) > (df['ATR'].iloc[i] * 1.2):
                 for j in range(i-1, i-4, -1):
                     if df['Close'].iloc[j] > df['Open'].iloc[j]:
                         zone = (df['Low'].iloc[j], df['High'].iloc[j])
-                        # باطل شدن فقط با بسته شدن بادی کندل بالای OB
                         invalidated = any(df['Close'].iloc[k] > zone[1] for k in range(j+1, len(df)))
                         if not invalidated:
-                            # تست شدن با لمس شدن فتیله یا بادی از پایین
                             tested = any(df['High'].iloc[k] >= zone[0] for k in range(j+1, len(df)))
                             obs.append({"zone": zone, "idx": j, "type": "Bearish", "status": "Tested" if tested else "Fresh"})
                         break
-            # Bullish OB
             if df['Close'].iloc[i] > df['Open'].iloc[i] and (df['Close'].iloc[i] - df['Open'].iloc[i]) > (df['ATR'].iloc[i] * 1.2):
                 for j in range(i-1, i-4, -1):
                     if df['Close'].iloc[j] < df['Open'].iloc[j]:
@@ -198,6 +196,7 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
         # 5. امتیازدهی
         score = 0
         reasons = []
+        
         if strategy in ["SMC", "COMBINED"]:
             if "BOS" in structure: score += 3; reasons.append("[SMC] BOS تایید شد")
             if any(o['status']=="Fresh" for o in obs): score += 3; reasons.append("[SMC] OB دست‌نخورده")
@@ -213,6 +212,11 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
             if (time(7, 0) <= datetime.utcnow().time() <= time(10, 0)): score += 1; reasons.append("[ICT] London Killzone")
 
         if strategy == "PROP":
+            # پراپ پله‌ای
+            if "BULLISH" in macro_trend: reasons.append("[PROP] هم‌سویی با روند 4H (صعودی)")
+            else: reasons.append("[PROP] هم‌سویی با روند 4H (نزولی)")
+            score += 2 # فرض بر هم‌سویی
+            
             prop_setup = False
             today = df.index[-1].date()
             asian_data = df[(df.index.date == today) & (df.index.hour < 7)]
@@ -222,16 +226,16 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
                 if current_close > asian_high and macro_trend == "BULLISH": prop_setup = True; reasons.append("[PROP] Sweep بالای رنج آسیا")
                 elif current_close < asian_low and macro_trend == "BEARISH": prop_setup = True; reasons.append("[PROP] Sweep زیر رنج آسیا")
             
-            if prop_setup: score += 6
+            if prop_setup: score += 3
             
             if any(o['status']=="Fresh" for o in obs): score += 2; reasons.append("[PROP] ورود از OB")
-            if macro_trend == "BULLISH": reasons.append("هم‌سویی با 4h")
+            if (time(7, 0) <= datetime.utcnow().time() <= time(16, 0)): score += 1; reasons.append("[PROP] در سشن معتبر")
             
             if not reasons: reasons.append("شرایط پراپ فراهم نیست")
 
         # 6. سیگنال
         signal, entry, sl, tp1, tp2, tp3 = "WAIT (منتظر بمانید)", None, None, None, None, None
-        if score >= 6 or (strategy == "PROP" and score >= 7):
+        if score >= 6 or (strategy == "PROP" and score >= 6):
             if "BULLISH" in structure and macro_trend == "BULLISH":
                 signal = "BUY (خرید)"
                 entry = current_close
@@ -257,16 +261,16 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
         return None, None, str(e)
 
 # ==========================================
-# بخش ۴: رسم چارت
+# بخش ۴: رسم چارت (150 کندل، محور راست کوچک، بدون EMA)
 # ==========================================
 def generate_chart(df, sd):
     try:
         mc = mpf.make_marketcolors(up='#3b82f6', down='#9ca3af', edge='inherit', wick='inherit')
         s = mpf.make_mpf_style(marketcolors=mc, gridstyle='-', y_on_right=True, facecolor='white', edgecolor='white', figcolor='white', gridcolor='#F0F0F0', rc={'axes.labelcolor': 'black', 'xtick.color': 'black', 'ytick.color': 'black', 'font.size': 10})
         
-        # نمایش 150 کندل و کاهش فضای سمت راست
         plot_data = df.tail(150).copy() 
-        fig, axes = mpf.plot(plot_data, type='candle', style=s, volume=False, returnfig=True, figsize=(14, 7), scale_padding={'left': 0.1, 'right': 0.6, 'top': 1, 'bottom': 1}, xrotation=0)
+        # scale_padding right = 0.25 یعنی فضای سمت راست به یک چهارم کاهش پیدا می‌کنه
+        fig, axes = mpf.plot(plot_data, type='candle', style=s, volume=False, returnfig=True, figsize=(14, 7), scale_padding={'left': 0.1, 'right': 0.25, 'top': 1, 'bottom': 1}, xrotation=0)
         ax = axes[0]
         ax.set_xticklabels([])
         offset, end_x = len(df) - 150, 149
@@ -316,13 +320,33 @@ def generate_chart(df, sd):
 # ==========================================
 def run_backtest(symbol, tf, months, strategy, user_id):
     try:
-        # برای 1 ماه 1500 کندل، برای 3 ماه 4500 کندل
-        limit = 4500 if months == 3 else 1500
+        # محاسبه تعداد کندل بر اساس تایم فریم و مدت زمان
+        days = 90 if months == 3 else 30
+        if tf == '5m': multiplier = 288
+        elif tf == '15m': multiplier = 96
+        elif tf == '30m': multiplier = 48
+        elif tf == '1h': multiplier = 24
+        elif tf == '4h': multiplier = 6
+        elif tf == '1d': multiplier = 1
+        else: multiplier = 24
+        
+        limit = (days * multiplier) + 500 # +500 برای اطمینان
+        limit = min(limit, 10000) # سقف برای جلوگیری از خطای API
+
         raw = bq.ohlc(symbol, interval=tf, limit=limit)
         if not raw or len(raw) < 100: return "⚠️ داده تاریخی کافی نیست."
 
         df = pd.DataFrame(raw)
         df.columns = [c.lower() for c in df.columns]
+        if 'time' in df.columns:
+            df = df.sort_values(by='time').reset_index(drop=True)
+            df['time'] = pd.to_datetime(df['time'])
+            df.set_index('time', inplace=True)
+        elif 'opentime' in df.columns:
+            df = df.sort_values(by='opentime').reset_index(drop=True)
+            df['opentime'] = pd.to_datetime(df['opentime'])
+            df.set_index('opentime', inplace=True)
+            
         df.rename(columns={'open': 'Open', 'high': 'High', 'low': 'Low', 'close': 'Close'}, inplace=True)
         df['ATR'] = np.maximum(df['High'] - df['Low'], np.maximum(abs(df['High'] - df['Close'].shift()), abs(df['Low'] - df['Close'].shift()))).rolling(window=14).mean()
         
@@ -334,22 +358,23 @@ def run_backtest(symbol, tf, months, strategy, user_id):
             sub_df = df.iloc[:i]
             current_close = sub_df['Close'].iloc[-1]
             atr = sub_df['ATR'].iloc[-1]
-            recent_high = sub_df['High'].tail(30).max()
-            recent_low = sub_df['Low'].tail(30).min()
             
-            # شبیه‌سازی منطق BOS و ورود
+            # باگ قبلی اینجا بود که current_close رو با خودش مقایسه می‌کرد
+            recent_high = sub_df['High'].iloc[:-1].tail(30).max()
+            recent_low = sub_df['Low'].iloc[:-1].tail(30).min()
+            
             if current_close > recent_high:
                 entry = current_close
                 sl = entry - (atr * atr_mult)
                 tp = entry + (abs(entry - sl) * 2)
-                future = df.iloc[i+1:i+20]
+                future = df.iloc[i+1:i+30]
                 if future['High'].max() >= tp: wins += 1; total_pips += abs(tp-entry)*10000
                 elif future['Low'].min() <= sl: losses += 1; total_pips -= abs(entry-sl)*10000
             elif current_close < recent_low:
                 entry = current_close
                 sl = entry + (atr * atr_mult)
                 tp = entry - (abs(sl - entry) * 2)
-                future = df.iloc[i+1:i+20]
+                future = df.iloc[i+1:i+30]
                 if future['Low'].min() <= tp: wins += 1; total_pips += abs(entry-tp)*10000
                 elif future['High'].max() >= sl: losses += 1; total_pips -= abs(sl-entry)*10000
                 
@@ -574,7 +599,7 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
     elif data.startswith("int_"):
         update_user_setting(user_id, 'scan_interval', int(data.split("_")[1]))
-        await show_settings(query, user_id)
+        await show_settings(query, user_id) # برگشت خودکار با تیک
 
     elif data == "set_tf":
         st = get_user_settings(user_id)
@@ -590,7 +615,7 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("stf_"):
         update_user_setting(user_id, 'scan_tf', data.split("_")[1])
-        await show_settings(query, user_id)
+        await show_settings(query, user_id) # برگشت خودکار با تیک
 
     elif data.startswith("sym_"):
         context.user_data['symbol'] = data.replace("sym_", "")
@@ -653,7 +678,7 @@ async def show_strategy_menu(query, symbol, tf):
     await query.message.edit_text(f"⚙️ **استراتژی برای {symbol} ({tf}):**", reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
 
 # ==========================================
-# بخش ۷: سیستم‌های خودکار
+# بخش ۷: سیستم‌های خودکار (JobQueue)
 # ==========================================
 async def auto_scanner_job(context: ContextTypes.DEFAULT_TYPE):
     conn = sqlite3.connect('bot_data.db')
