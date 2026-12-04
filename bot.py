@@ -19,7 +19,7 @@ bq = Biquote()
 # بخش ۱: دیتابیس
 # ==========================================
 def init_db():
-    conn = sqlite3.connect('bot_data.db')
+    conn = sqlite3.connect('bot_data.db', timeout=10)
     c = conn.cursor()
     c.execute('''CREATE TABLE IF NOT EXISTS journal 
                  (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, date TEXT, symbol TEXT, tf TEXT, strategy TEXT, 
@@ -31,7 +31,7 @@ def init_db():
     conn.close()
 
 def get_user_settings(user_id):
-    conn = sqlite3.connect('bot_data.db')
+    conn = sqlite3.connect('bot_data.db', timeout=10)
     c = conn.cursor()
     c.execute("SELECT auto_scan, scan_interval, scan_tf, atr_mult, rr_ratio, dxy_filter FROM users WHERE user_id=?", (user_id,))
     row = c.fetchone()
@@ -43,7 +43,7 @@ def get_user_settings(user_id):
     return {"auto_scan": row[0], "scan_interval": row[1], "scan_tf": row[2], "atr_mult": row[3], "rr_ratio": row[4], "dxy_filter": row[5]}
 
 def update_user_setting(user_id, setting, value):
-    conn = sqlite3.connect('bot_data.db')
+    conn = sqlite3.connect('bot_data.db', timeout=10)
     c = conn.cursor()
     c.execute(f"UPDATE users SET {setting}=? WHERE user_id=?", (value, user_id))
     conn.commit()
@@ -110,7 +110,7 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
         df['ATR'] = df['TR'].rolling(window=14).mean()
         atr = df['ATR'].iloc[-1]
         
-        min_dist = 10.0 if "XAU" in symbol else 0.0020
+        min_dist = 5.0 if "XAU" in symbol else 0.0010
 
         dxy_warning = ""
         if dxy_filter:
@@ -339,7 +339,7 @@ def generate_trade_chart(df, trade):
         return None
 
 # ==========================================
-# بخش ۵: بک‌تست
+# بخش ۵: بک‌تست (اصلاح شده)
 # ==========================================
 def calc_pips(symbol, entry, exit_price):
     diff = abs(entry - exit_price)
@@ -379,13 +379,13 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         trades = []
         settings = get_user_settings(user_id)
         atr_mult = settings['atr_mult']
-        min_dist = 10.0 if "XAU" in symbol else 0.0020
+        min_dist = 5.0 if "XAU" in symbol else 0.0010 # کاهش فاصله
         
         current_balance = init_balance
         peak_balance = init_balance
         max_dd = 0.0
         
-        for i in range(100, len(df)-300):
+        for i in range(100, len(df)-5):
             sub_df = df.iloc[:i]
             current_close = sub_df['Close'].iloc[-1]
             atr = sub_df['ATR'].iloc[-1]
@@ -420,7 +420,7 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
             else:
                 continue
 
-            future = df.iloc[i+1:i+300]
+            future = df.iloc[i:i+300] # شروع از کندل بعد از ورود
             outcome = "None"
             pips = 0.0
             exit_price = 0
@@ -469,25 +469,33 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                         pips = calc_pips(symbol, entry, tp1)
                         break
 
-            if outcome != "None":
-                sl_pips = calc_pips(symbol, entry, sl)
-                risk_amount = current_balance * (risk_pct / 100)
-                lot = risk_amount / (sl_pips * 10) if sl_pips > 0 else 0
-                
-                profit_usd = (pips / sl_pips) * risk_amount
-                current_balance += profit_usd
-                
-                if current_balance > peak_balance:
-                    peak_balance = current_balance
-                dd = (peak_balance - current_balance) / peak_balance * 100
-                if dd > max_dd: max_dd = dd
+            # اگر در 300 کندل به هیچ هدفی نخورد، با قیمت فعلی بسته می‌شود (Time Exit)
+            if outcome == "None":
+                exit_price = future['Close'].iloc[-1]
+                if signal == "BUY":
+                    pips = calc_pips(symbol, entry, exit_price)
+                else:
+                    pips = calc_pips(symbol, exit_price, entry)
+                outcome = "Time Exit"
 
-                trades.append({
-                    "date": df.index[i].strftime("%Y-%m-%d %H:%M"),
-                    "signal": signal, "entry": entry, "sl": sl, "tp": tp1, 
-                    "exit": exit_price, "outcome": outcome, "pips": pips, "reason": reason,
-                    "lot": lot, "profit_usd": profit_usd
-                })
+            sl_pips = calc_pips(symbol, entry, sl)
+            risk_amount = current_balance * (risk_pct / 100)
+            lot = risk_amount / (sl_pips * 10) if sl_pips > 0 else 0
+            
+            profit_usd = (pips / sl_pips) * risk_amount
+            current_balance += profit_usd
+            
+            if current_balance > peak_balance:
+                peak_balance = current_balance
+            dd = (peak_balance - current_balance) / peak_balance * 100
+            if dd > max_dd: max_dd = dd
+
+            trades.append({
+                "date": df.index[i-1].strftime("%Y-%m-%d %H:%M"),
+                "signal": signal, "entry": entry, "sl": sl, "tp": tp1, 
+                "exit": exit_price, "outcome": outcome, "pips": pips, "reason": reason,
+                "lot": lot, "profit_usd": profit_usd
+            })
                 
         wins = sum(1 for t in trades if "TP" in t['outcome'])
         losses = sum(1 for t in trades if t['outcome'] == "SL")
@@ -570,6 +578,7 @@ async def show_bt_details(query, context, page):
     for i in range(start_idx, end_idx):
         t = trades[i]
         emoji = "🟢" if "TP" in t['outcome'] else "🔴"
+        if t['outcome'] == "Time Exit": emoji = "⚪"
         msg += f"{emoji} **{t['date']} | {t['signal']}**\n"
         msg += f"📌 دلیل: {t['reason']}\n"
         msg += f"📍 Entry: `{t['entry']:.5f}` | SL: `{t['sl']:.5f}` | TP: `{t['tp']:.5f}`\n"
@@ -595,7 +604,7 @@ async def show_bt_details(query, context, page):
             t = trades[i]
             chart_buf = generate_trade_chart(df, t)
             if chart_buf:
-                caption = f"📈 Chart for {t['signal']} | Outcome: {t['outcome']} | Pips: {t['pips']:.1f}"
+                caption = f"📈 {t['signal']} | {t['outcome']} | Pips: {t['pips']:.1f}"
                 await context.bot.send_photo(chat_id=query.message.chat_id, photo=chart_buf, caption=caption)
                 
     except Exception as e:
@@ -872,10 +881,10 @@ async def show_strategy_menu(query, symbol, tf):
     await query.message.edit_text(f"⚙️ **استراتژی برای {symbol} ({tf}):**", reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
 
 # ==========================================
-# بخش ۷: سیستم‌های خودکار (این بخش در کد قبلی جا افتاده بود)
+# بخش ۷: سیستم‌های خودکار
 # ==========================================
 async def auto_scanner_job(context: ContextTypes.DEFAULT_TYPE):
-    conn = sqlite3.connect('bot_data.db')
+    conn = sqlite3.connect('bot_data.db', timeout=10)
     c = conn.cursor()
     c.execute("SELECT user_id, scan_tf FROM users WHERE auto_scan=1")
     users = c.fetchall()
@@ -886,7 +895,7 @@ async def auto_scanner_job(context: ContextTypes.DEFAULT_TYPE):
             _, sd, _ = analyze_market(sym, tf, "COMBINED", user_id)
             if sd and sd['score'] >= 8:
                 msg = f"🚨 **AUTO SCAN ALERT** 🚨\n\n" + generate_message(sd)
-                conn2 = sqlite3.connect('bot_data.db')
+                conn2 = sqlite3.connect('bot_data.db', timeout=10)
                 c2 = conn2.cursor()
                 c2.execute("INSERT INTO journal (user_id, date, symbol, tf, strategy, signal, entry, sl, tp1, tp2, tp3, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                           (user_id, datetime.now().strftime("%Y-%m-%d %H:%M"), sd['symbol'], sd['tf'], sd['strategy'], sd['signal'], sd['entry'], sd['sl'], sd['tp1'], sd['tp2'], sd['tp3'], "Pending"))
@@ -895,7 +904,7 @@ async def auto_scanner_job(context: ContextTypes.DEFAULT_TYPE):
                 except: pass
 
 async def live_tracker_job(context: ContextTypes.DEFAULT_TYPE):
-    conn = sqlite3.connect('bot_data.db')
+    conn = sqlite3.connect('bot_data.db', timeout=10)
     c = conn.cursor()
     c.execute("SELECT id, user_id, symbol, signal, entry, sl, tp1, tp2, tp3 FROM journal WHERE status='Pending'")
     trades = c.fetchall()
@@ -936,7 +945,7 @@ async def live_tracker_job(context: ContextTypes.DEFAULT_TYPE):
     conn.close()
 
 async def daily_report_job(context: ContextTypes.DEFAULT_TYPE):
-    conn = sqlite3.connect('bot_data.db')
+    conn = sqlite3.connect('bot_data.db', timeout=10)
     c = conn.cursor()
     c.execute("SELECT user_id FROM users")
     users = c.fetchall()
@@ -1037,7 +1046,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif context.user_data.get('note_j_id'):
         j_id = context.user_data['note_j_id']
-        conn = sqlite3.connect('bot_data.db')
+        conn = sqlite3.connect('bot_data.db', timeout=10)
         conn.execute("UPDATE journal SET note=? WHERE id=?", (text, j_id))
         conn.commit(); conn.close()
         context.user_data['note_j_id'] = None
@@ -1046,7 +1055,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.user_data.get('photo_j_id'):
         j_id = context.user_data['photo_j_id']
-        conn = sqlite3.connect('bot_data.db')
+        conn = sqlite3.connect('bot_data.db', timeout=10)
         conn.execute("UPDATE journal SET image_id=? WHERE id=?", (update.message.photo[-1].file_id, j_id))
         conn.commit(); conn.close()
         context.user_data['photo_j_id'] = None
