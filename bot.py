@@ -9,7 +9,7 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 from datetime import datetime, time, timedelta
 from biquote import Biquote
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, InputMediaPhoto
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
@@ -306,9 +306,44 @@ def generate_chart(df, sd):
         print("Chart Err:", e)
         return None
 
+# رسم چارت برای معاملات بک‌تست
+def generate_trade_chart(df, trade):
+    try:
+        trade_time = pd.to_datetime(trade['date'])
+        idx = df.index.get_indexer([trade_time], method='nearest')[0]
+        start_idx = max(0, idx - 20)
+        end_idx = min(len(df), idx + 25)
+        slice_df = df.iloc[start_idx:end_idx].copy()
+
+        mc = mpf.make_marketcolors(up='#3b82f6', down='#9ca3af', edge='inherit', wick='inherit')
+        s = mpf.make_mpf_style(marketcolors=mc, gridstyle='-', y_on_right=True, facecolor='white', edgecolor='white', figcolor='white', gridcolor='#F0F0F0', rc={'axes.labelcolor': 'black', 'xtick.color': 'black', 'ytick.color': 'black', 'font.size': 8})
+
+        fig, axes = mpf.plot(slice_df, type='candle', style=s, volume=False, returnfig=True, figsize=(8, 4))
+        ax = axes[0]
+        ax.set_xticklabels([])
+
+        ax.axhline(y=trade['entry'], color='#FF9800', linestyle='--', linewidth=1.5)
+        ax.axhline(y=trade['sl'], color='#F44336', linestyle='--', linewidth=1.5)
+        ax.axhline(y=trade['tp'], color='#4CAF50', linestyle='--', linewidth=1.5)
+
+        buf = io.BytesIO()
+        plt.savefig(buf, dpi=150, bbox_inches='tight', facecolor=fig.get_facecolor())
+        buf.seek(0)
+        plt.close(fig)
+        return buf
+    except Exception as e:
+        print("Trade Chart Error:", e)
+        return None
+
 # ==========================================
-# بخش ۵: بک‌تست (با ثبت جزئیات معاملات)
+# بخش ۵: بک‌تست (با محاسبه دقیق پیپ)
 # ==========================================
+def calc_pips(symbol, entry, exit_price):
+    diff = abs(entry - exit_price)
+    if "XAU" in symbol: return diff * 10 # طلا معمولا 1 پیپ = 0.1
+    elif "JPY" in symbol: return diff * 100
+    else: return diff * 10000
+
 def run_backtest(symbol, tf, months, strategy, user_id):
     try:
         days = 90 if months == 3 else 30
@@ -375,7 +410,6 @@ def run_backtest(symbol, tf, months, strategy, user_id):
             else:
                 continue
 
-            # شبیه‌سازی خروج
             future = df.iloc[i+1:i+30]
             outcome = "None"
             pips = 0.0
@@ -386,53 +420,52 @@ def run_backtest(symbol, tf, months, strategy, user_id):
                     if row['Low'] <= sl:
                         outcome = "SL"
                         exit_price = sl
-                        pips = -risk * 10000
+                        pips = -calc_pips(symbol, entry, sl)
                         break
                     elif row['High'] >= tp3:
                         outcome = "TP3"
                         exit_price = tp3
-                        pips = risk * 4 * 10000
+                        pips = calc_pips(symbol, entry, tp3)
                         break
                     elif row['High'] >= tp2:
                         outcome = "TP2"
                         exit_price = tp2
-                        pips = risk * 3 * 10000
+                        pips = calc_pips(symbol, entry, tp2)
                         break
                     elif row['High'] >= tp1:
                         outcome = "TP1"
                         exit_price = tp1
-                        pips = risk * 2 * 10000
+                        pips = calc_pips(symbol, entry, tp1)
                         break
                 elif signal == "SELL":
                     if row['High'] >= sl:
                         outcome = "SL"
                         exit_price = sl
-                        pips = -risk * 10000
+                        pips = -calc_pips(symbol, entry, sl)
                         break
                     elif row['Low'] <= tp3:
                         outcome = "TP3"
                         exit_price = tp3
-                        pips = risk * 4 * 10000
+                        pips = calc_pips(symbol, entry, tp3)
                         break
                     elif row['Low'] <= tp2:
                         outcome = "TP2"
                         exit_price = tp2
-                        pips = risk * 3 * 10000
+                        pips = calc_pips(symbol, entry, tp2)
                         break
                     elif row['Low'] <= tp1:
                         outcome = "TP1"
                         exit_price = tp1
-                        pips = risk * 2 * 10000
+                        pips = calc_pips(symbol, entry, tp1)
                         break
 
             if outcome != "None":
                 trades.append({
                     "date": df.index[i].strftime("%Y-%m-%d %H:%M"),
-                    "signal": signal, "entry": entry, "sl": sl, "tp": tp1, # برای خلاصه
+                    "signal": signal, "entry": entry, "sl": sl, "tp": tp1, 
                     "exit": exit_price, "outcome": outcome, "pips": pips, "reason": reason
                 })
                 
-        # محاسبه آمار کلی
         wins = sum(1 for t in trades if "TP" in t['outcome'])
         losses = sum(1 for t in trades if t['outcome'] == "SL")
         total_pips = sum(t['pips'] for t in trades)
@@ -441,6 +474,7 @@ def run_backtest(symbol, tf, months, strategy, user_id):
         
         return {
             "trades": trades,
+            "df": df, # برای رسم چارت
             "summary": f"🧪 **گزارش بک‌تست {symbol} ({tf}) - {months} ماه**\n\n📊 کل معاملات: {total}\n✅ برد: {wins}\n❌ باخت: {losses}\n📈 وین‌ریت: {win_rate:.1f}%\n💰 مجموع پیپ: {total_pips:.1f}"
         }
     except Exception as e:
@@ -478,14 +512,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.callback_query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
 
-# تابع نمایش جزئیات بک‌تست (صفحه‌بندی)
 async def show_bt_details(query, context, page):
     bt_data = context.user_data.get('bt_data')
-    if not bt_data or not bt_data['trades']:
+    if not bt_data or not bt_data.get('trades'):
         await query.message.edit_text("❌ معامله‌ای برای نمایش وجود ندارد.")
         return
         
     trades = bt_data['trades']
+    df = bt_data['df']
     per_page = 5
     start_idx = page * per_page
     end_idx = min(start_idx + per_page, len(trades))
@@ -494,6 +528,8 @@ async def show_bt_details(query, context, page):
         return
         
     msg = f"📋 **جزئیات معاملات (صفحه {page + 1})**\n\n"
+    media_group = []
+    
     for i in range(start_idx, end_idx):
         t = trades[i]
         emoji = "🟢" if "TP" in t['outcome'] else "🔴"
@@ -503,6 +539,11 @@ async def show_bt_details(query, context, page):
         msg += f"🏁 خروج: {t['outcome']} ({t['exit']:.5f})\n"
         msg += f"💰 نتیجه: `{t['pips']:+.1f}` پیپ\n"
         msg += "➖➖➖➖➖➖\n"
+        
+        # تولید چارت
+        chart_buf = generate_trade_chart(df, t)
+        if chart_buf:
+            media_group.append(InputMediaPhoto(media=chart_buf, caption=f"#{i+1} {t['signal']} | {t['outcome']}"))
         
     kb = []
     nav_buttons = []
@@ -517,7 +558,10 @@ async def show_bt_details(query, context, page):
     
     try:
         await query.message.edit_text(msg, reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
-    except: pass
+        if media_group:
+            await context.bot.send_media_group(chat_id=query.message.chat_id, media=media_group)
+    except Exception as e:
+        print("Send Details Err:", e)
 
 async def show_settings(query, user_id):
     st = get_user_settings(user_id)
@@ -613,6 +657,10 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.edit_text(result['summary'], reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
         
     elif data.startswith("btdetails_"):
+        page = int(data.split("_")[1])
+        await show_bt_details(query, context, page)
+        
+    elif data.startswith("btpage_"):
         page = int(data.split("_")[1])
         await show_bt_details(query, context, page)
 
