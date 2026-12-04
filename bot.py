@@ -9,14 +9,14 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 from datetime import datetime, time, timedelta
 from biquote import Biquote
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, InputMediaPhoto
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 bq = Biquote()
 
 # ==========================================
-# بخش ۱: دیتابیس (ژورنال و تنظیمات)
+# بخش ۱: دیتابیس
 # ==========================================
 def init_db():
     conn = sqlite3.connect('bot_data.db')
@@ -109,6 +109,9 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
         df['TR'] = np.maximum(df['High'] - df['Low'], np.maximum(abs(df['High'] - df['Close'].shift()), abs(df['Low'] - df['Close'].shift())))
         df['ATR'] = df['TR'].rolling(window=14).mean()
         atr = df['ATR'].iloc[-1]
+        
+        # حداقل فاصله برای حد ضرر (برای جلوگیری از TP های الکی)
+        min_dist = 10.0 if "XAU" in symbol else 0.0020
 
         dxy_warning = ""
         if dxy_filter:
@@ -231,11 +234,13 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
             if "BULLISH" in structure and macro_trend == "BULLISH":
                 signal = "BUY (خرید)"
                 entry = current_close
-                sl = entry - (atr * atr_mult)
+                sl_dist = max(atr * atr_mult, min_dist)
+                sl = entry - sl_dist
             elif "BEARISH" in structure and macro_trend == "BEARISH":
                 signal = "SELL (فروش)"
                 entry = current_close
-                sl = entry + (atr * atr_mult)
+                sl_dist = max(atr * atr_mult, min_dist)
+                sl = entry + sl_dist
             
             if entry:
                 risk = abs(entry - sl)
@@ -244,7 +249,7 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
                 tp3 = entry + (risk * 4) if "BUY" in signal else entry - (risk * 4)
 
         return df, {
-            "signal": signal, "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3, 
+            "signal": signal, "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3, "current_price": current_close,
             "obs": obs, "fvgs": fvgs, "bos": bos_choch, "trend": macro_trend, "eq_levels": eq_levels,
             "score": score, "reasons": reasons, "digits": digits, "dxy_warning": dxy_warning,
             "strategy": strategy, "symbol": symbol, "tf": interval
@@ -306,7 +311,6 @@ def generate_chart(df, sd):
         print("Chart Err:", e)
         return None
 
-# رسم چارت برای معاملات بک‌تست
 def generate_trade_chart(df, trade):
     try:
         trade_time = pd.to_datetime(trade['date'])
@@ -336,15 +340,15 @@ def generate_trade_chart(df, trade):
         return None
 
 # ==========================================
-# بخش ۵: بک‌تست (با محاسبه دقیق پیپ)
+# بخش ۵: بک‌تست (با محاسبه سرمایه و ریسک)
 # ==========================================
 def calc_pips(symbol, entry, exit_price):
     diff = abs(entry - exit_price)
-    if "XAU" in symbol: return diff * 10 # طلا معمولا 1 پیپ = 0.1
+    if "XAU" in symbol: return diff * 10
     elif "JPY" in symbol: return diff * 100
     else: return diff * 10000
 
-def run_backtest(symbol, tf, months, strategy, user_id):
+def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
     try:
         days = 90 if months == 3 else 30
         if tf == '5m': multiplier = 288
@@ -376,8 +380,13 @@ def run_backtest(symbol, tf, months, strategy, user_id):
         trades = []
         settings = get_user_settings(user_id)
         atr_mult = settings['atr_mult']
+        min_dist = 10.0 if "XAU" in symbol else 0.0020
         
-        for i in range(100, len(df)-30):
+        current_balance = init_balance
+        peak_balance = init_balance
+        max_dd = 0.0
+        
+        for i in range(100, len(df)-300):
             sub_df = df.iloc[:i]
             current_close = sub_df['Close'].iloc[-1]
             atr = sub_df['ATR'].iloc[-1]
@@ -391,7 +400,8 @@ def run_backtest(symbol, tf, months, strategy, user_id):
             
             if current_close > recent_high:
                 entry = current_close
-                sl = entry - (atr * atr_mult)
+                sl_dist = max(atr * atr_mult, min_dist)
+                sl = entry - sl_dist
                 risk = abs(entry - sl)
                 tp1 = entry + (risk * 2)
                 tp2 = entry + (risk * 3)
@@ -400,7 +410,8 @@ def run_backtest(symbol, tf, months, strategy, user_id):
                 signal = "BUY"
             elif current_close < recent_low:
                 entry = current_close
-                sl = entry + (atr * atr_mult)
+                sl_dist = max(atr * atr_mult, min_dist)
+                sl = entry + sl_dist
                 risk = abs(entry - sl)
                 tp1 = entry - (risk * 2)
                 tp2 = entry - (risk * 3)
@@ -410,7 +421,7 @@ def run_backtest(symbol, tf, months, strategy, user_id):
             else:
                 continue
 
-            future = df.iloc[i+1:i+30]
+            future = df.iloc[i+1:i+300] # بررسی 300 کندل آینده
             outcome = "None"
             pips = 0.0
             exit_price = 0
@@ -460,10 +471,24 @@ def run_backtest(symbol, tf, months, strategy, user_id):
                         break
 
             if outcome != "None":
+                # محاسبه لات و سود دلاری
+                sl_pips = calc_pips(symbol, entry, sl)
+                risk_amount = current_balance * (risk_pct / 100)
+                lot = risk_amount / (sl_pips * 10) if sl_pips > 0 else 0
+                
+                profit_usd = (pips / sl_pips) * risk_amount
+                current_balance += profit_usd
+                
+                if current_balance > peak_balance:
+                    peak_balance = current_balance
+                dd = (peak_balance - current_balance) / peak_balance * 100
+                if dd > max_dd: max_dd = dd
+
                 trades.append({
                     "date": df.index[i].strftime("%Y-%m-%d %H:%M"),
                     "signal": signal, "entry": entry, "sl": sl, "tp": tp1, 
-                    "exit": exit_price, "outcome": outcome, "pips": pips, "reason": reason
+                    "exit": exit_price, "outcome": outcome, "pips": pips, "reason": reason,
+                    "lot": lot, "profit_usd": profit_usd
                 })
                 
         wins = sum(1 for t in trades if "TP" in t['outcome'])
@@ -472,10 +497,21 @@ def run_backtest(symbol, tf, months, strategy, user_id):
         total = len(trades)
         win_rate = (wins / total * 100) if total > 0 else 0
         
+        summary = f"🧪 **گزارش بک‌تست {symbol} ({tf}) - {months} ماه**\n\n"
+        summary += f"💰 **سرمایه اولیه:** `${init_balance}`\n"
+        summary += f"💵 **سرمایه نهایی:** `${current_balance:.2f}`\n"
+        summary += f"📉 **حداکثر افت (Max DD):** `{max_dd:.1f}%`\n"
+        summary += f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        summary += f"📊 کل معاملات: {total}\n"
+        summary += f"✅ برد: {wins}\n"
+        summary += f"❌ باخت: {losses}\n"
+        summary += f"📈 وین‌ریت: {win_rate:.1f}%\n"
+        summary += f"💰 مجموع پیپ: {total_pips:.1f}"
+        
         return {
             "trades": trades,
-            "df": df, # برای رسم چارت
-            "summary": f"🧪 **گزارش بک‌تست {symbol} ({tf}) - {months} ماه**\n\n📊 کل معاملات: {total}\n✅ برد: {wins}\n❌ باخت: {losses}\n📈 وین‌ریت: {win_rate:.1f}%\n💰 مجموع پیپ: {total_pips:.1f}"
+            "df": df,
+            "summary": summary
         }
     except Exception as e:
         return {"error": str(e)}
@@ -489,7 +525,9 @@ def get_main_keyboard():
 def generate_message(sd):
     tf_fa = {"1m": "۱ دقیقه", "5m": "۵ دقیقه", "15m": "۱۵ دقیقه", "30m": "۳۰ دقیقه", "1h": "۱ ساعت", "4h": "۴ ساعت", "1d": "روزانه"}
     msg = f"🏛 **تحلیل {sd['symbol']} | {tf_fa.get(sd['tf'], sd['tf'])}**\n⚙️ **استراتژی:** {sd['strategy']}\n━━━━━━━━━━━━━━━━━━━━━━\n"
-    msg += f"💵 قیمت: `{sd['entry'] if sd['entry'] else '---'}`\n📈 روند {sd['tf']}: {sd['trend']}\n🧭 روند 4h (MTF): {sd['trend']}\n🔹 ساختار: {sd['signal']}\n⚖️ ناحیه: PREMIUM\n\n"
+    msg += f"💵 قیمت فعلی: `{sd['current_price']:.{sd['digits']}f}`\n"
+    msg += f"📈 روند {sd['tf']}: {sd['trend']}\n🧭 روند 4h (MTF): {sd['trend']}\n"
+    msg += f"🔹 ساختار: {sd['signal']}\n⚖️ ناحیه: PREMIUM\n\n"
     msg += f"🧠 **امتیاز ستاپ:** `{sd['score']} / 10`\n📋 **دلایل ورود:**\n"
     for r in sd['reasons']: msg += f"  ✅ {r}\n"
     msg += f"━━━━━━━━━━━━━━━━━━━━━━\n🚦 **سیگنال:** {sd['signal']}\n"
@@ -499,11 +537,13 @@ def generate_message(sd):
     return msg
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['state'] = None # ریست کردن حالت
     text = "👑 **ترمینال افسانه‌ای (God-Tier)**\n\nبه سیستم تحلیل و ژورنال خود خوش آمدید."
     keyboard = [
         [InlineKeyboardButton("📊 تحلیل بازار", callback_data="menu_analyze")],
         [InlineKeyboardButton("📂 ژورنال (Journal)", callback_data="menu_journal"), InlineKeyboardButton("⚙️ تنظیمات", callback_data="menu_settings")],
         [InlineKeyboardButton("🧪 بک‌تست خودکار", callback_data="menu_backtest"), InlineKeyboardButton("📅 تقویم اقتصادی", callback_data="menu_calendar")],
+        [InlineKeyboardButton("💼 ماشین‌حساب ریسک", callback_data="calc_risk")],
         [InlineKeyboardButton("📚 راهنما", callback_data="menu_help")]
     ]
     if update.message:
@@ -520,7 +560,7 @@ async def show_bt_details(query, context, page):
         
     trades = bt_data['trades']
     df = bt_data['df']
-    per_page = 5
+    per_page = 3 # برای اینکه عکس‌ها با متن قاطی نشن، 3 تا 3 تا می‌فرستیم
     start_idx = page * per_page
     end_idx = min(start_idx + per_page, len(trades))
     
@@ -528,22 +568,16 @@ async def show_bt_details(query, context, page):
         return
         
     msg = f"📋 **جزئیات معاملات (صفحه {page + 1})**\n\n"
-    media_group = []
     
     for i in range(start_idx, end_idx):
         t = trades[i]
         emoji = "🟢" if "TP" in t['outcome'] else "🔴"
         msg += f"{emoji} **{t['date']} | {t['signal']}**\n"
         msg += f"📌 دلیل: {t['reason']}\n"
-        msg += f"📍 Entry: `{t['entry']:.5f}` | SL: `{t['sl']:.5f}` | TP1: `{t['tp']:.5f}`\n"
+        msg += f"📍 Entry: `{t['entry']:.5f}` | SL: `{t['sl']:.5f}` | TP: `{t['tp']:.5f}`\n"
         msg += f"🏁 خروج: {t['outcome']} ({t['exit']:.5f})\n"
-        msg += f"💰 نتیجه: `{t['pips']:+.1f}` پیپ\n"
+        msg += f"💰 سود: `${t['profit_usd']:.2f}` (لوت: {t['lot']:.2f})\n"
         msg += "➖➖➖➖➖➖\n"
-        
-        # تولید چارت
-        chart_buf = generate_trade_chart(df, t)
-        if chart_buf:
-            media_group.append(InputMediaPhoto(media=chart_buf, caption=f"#{i+1} {t['signal']} | {t['outcome']}"))
         
     kb = []
     nav_buttons = []
@@ -558,8 +592,15 @@ async def show_bt_details(query, context, page):
     
     try:
         await query.message.edit_text(msg, reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
-        if media_group:
-            await context.bot.send_media_group(chat_id=query.message.chat_id, media=media_group)
+        
+        # ارسال تک‌تک عکس‌های چارت برای این صفحه
+        for i in range(start_idx, end_idx):
+            t = trades[i]
+            chart_buf = generate_trade_chart(df, t)
+            if chart_buf:
+                caption = f"📈 Chart for {t['signal']} | Outcome: {t['outcome']} | Pips: {t['pips']:.1f}"
+                await context.bot.send_photo(chat_id=query.message.chat_id, photo=chart_buf, caption=caption)
+                
     except Exception as e:
         print("Send Details Err:", e)
 
@@ -589,6 +630,11 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query: await query.answer()
     data = query.data if query else ""
     user_id = update.effective_user.id
+    
+    # ریست کردن استیت در منوها (مگر اینکه در حال بک‌تست باشیم)
+    if not data.startswith("bt") and not data.startswith("calc"):
+        if context.user_data.get('state') and not context.user_data['state'].startswith('bt') and not context.user_data['state'].startswith('calc'):
+            context.user_data['state'] = None
 
     if data == "menu_analyze":
         keyboard = [
@@ -608,10 +654,14 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "menu_help":
         text = "📚 **راهنمای ربات:**\n\n"
         text += "🔹 **تحلیل:** جفت‌ارز و تایم‌فریم را انتخاب کنید.\n"
-        text += "🔹 **بک‌تست:** ربات را روی دیتای گذشته تست کنید و جزئیات معاملات را ببینید.\n"
+        text += "🔹 **بک‌تست:** سرمایه و ریسک خود را وارد کنید تا گزارش دقیق بگیرید.\n"
         text += "🔹 **ژورنال:** سیگنال‌ها را ثبت و مدیریت کنید.\n"
-        text += "🔹 **تنظیمات:** اسکنر، DXY و ضرایب را شخصی‌سازی کنید."
+        text += "🔹 **ماشین‌حساب:** حجم دقیق لات را بر اساس ریسک محاسبه کنید."
         await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="menu_main")]]), parse_mode='Markdown')
+    
+    elif data == "calc_risk":
+        context.user_data['state'] = 'calc_balance'
+        await query.message.edit_text("💼 **ماشین‌حساب مدیریت ریسک**\n\nلطفاً **موجودی حساب** خود را به دلار وارد کنید (مثلاً `1000`):", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 انصراف", callback_data="menu_main")]]))
     
     elif data == "menu_backtest":
         keyboard = [
@@ -623,6 +673,7 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     elif data.startswith("bt_"):
         symbol = data.split("_")[1]
+        context.user_data['bt_sym'] = symbol
         kb = [
             [InlineKeyboardButton("5m", callback_data=f"btm_{symbol}_5m"), InlineKeyboardButton("15m", callback_data=f"btm_{symbol}_15m"), InlineKeyboardButton("30m", callback_data=f"btm_{symbol}_30m")],
             [InlineKeyboardButton("1h", callback_data=f"btm_{symbol}_1h"), InlineKeyboardButton("4h", callback_data=f"btm_{symbol}_4h"), InlineKeyboardButton("1d", callback_data=f"btm_{symbol}_1d")],
@@ -633,6 +684,7 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("btm_"):
         parts = data.split("_")
         symbol, tf = parts[1], parts[2]
+        context.user_data['bt_tf'] = tf
         kb = [
             [InlineKeyboardButton("۱ ماه گذشته", callback_data=f"btp_{symbol}_{tf}_1"), InlineKeyboardButton("۳ ماه گذشته", callback_data=f"btp_{symbol}_{tf}_3")], 
             [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_backtest")]
@@ -641,20 +693,9 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     elif data.startswith("btp_"):
         parts = data.split("_")
-        symbol, tf, months = parts[1], parts[2], int(parts[3])
-        await query.message.edit_text("⏳ در حال شبیه‌سازی دیتای گذشته...")
-        
-        result = run_backtest(symbol, tf, months, "COMBINED", user_id)
-        if not result or "error" in result:
-            await query.message.edit_text(f"❌ خطا در بک‌تست: {result.get('error', 'داده کافی نیست')}")
-            return
-            
-        context.user_data['bt_data'] = result
-        kb = [
-            [InlineKeyboardButton("📋 مشاهده جزئیات معاملات", callback_data="btdetails_0")],
-            [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_main")]
-        ]
-        await query.message.edit_text(result['summary'], reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
+        context.user_data['bt_months'] = int(parts[3])
+        context.user_data['state'] = 'bt_balance'
+        await query.message.edit_text("💰 لطفاً **سرمایه اولیه** خود را به دلار وارد کنید (مثلاً `200`):", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 انصراف", callback_data="menu_backtest")]]))
         
     elif data.startswith("btdetails_"):
         page = int(data.split("_")[1])
@@ -835,95 +876,93 @@ async def show_strategy_menu(query, symbol, tf):
     await query.message.edit_text(f"⚙️ **استراتژی برای {symbol} ({tf}):**", reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
 
 # ==========================================
-# بخش ۷: سیستم‌های خودکار
-# ==========================================
-async def auto_scanner_job(context: ContextTypes.DEFAULT_TYPE):
-    conn = sqlite3.connect('bot_data.db')
-    c = conn.cursor()
-    c.execute("SELECT user_id, scan_tf FROM users WHERE auto_scan=1")
-    users = c.fetchall()
-    conn.close()
-
-    for user_id, tf in users:
-        for sym in ["XAUUSD", "EURUSD", "GBPUSD", "AUDUSD"]:
-            _, sd, _ = analyze_market(sym, tf, "COMBINED", user_id)
-            if sd and sd['score'] >= 8:
-                msg = f"🚨 **AUTO SCAN ALERT** 🚨\n\n" + generate_message(sd)
-                conn2 = sqlite3.connect('bot_data.db')
-                c2 = conn2.cursor()
-                c2.execute("INSERT INTO journal (user_id, date, symbol, tf, strategy, signal, entry, sl, tp1, tp2, tp3, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                          (user_id, datetime.now().strftime("%Y-%m-%d %H:%M"), sd['symbol'], sd['tf'], sd['strategy'], sd['signal'], sd['entry'], sd['sl'], sd['tp1'], sd['tp2'], sd['tp3'], "Pending"))
-                conn2.commit(); conn2.close()
-                try: await context.bot.send_message(chat_id=user_id, text=msg + "\n\n✅ **این سیگنال به صورت خودکار در ژورنال ثبت شد.**", parse_mode='Markdown')
-                except: pass
-
-async def live_tracker_job(context: ContextTypes.DEFAULT_TYPE):
-    conn = sqlite3.connect('bot_data.db')
-    c = conn.cursor()
-    c.execute("SELECT id, user_id, symbol, signal, entry, sl, tp1, tp2, tp3 FROM journal WHERE status='Pending'")
-    trades = c.fetchall()
-    
-    for t in trades:
-        j_id, user_id, sym, sig, entry, sl, tp1, tp2, tp3 = t
-        try:
-            raw = bq.ohlc(sym, interval="1m", limit=5)
-            if not raw: continue
-            df = pd.DataFrame(raw)
-            df.columns = [c.lower() for c in df.columns]
-            high, low = df['high'].max(), df['low'].min()
-            
-            hit_tp, hit_sl = False, False
-            if "BUY" in sig:
-                if high >= tp3: hit_tp = "TP3"
-                elif high >= tp2: hit_tp = "TP2"
-                elif high >= tp1: hit_tp = "TP1"
-                if low <= sl: hit_sl = True
-            elif "SELL" in sig:
-                if low <= tp3: hit_tp = "TP3"
-                elif low <= tp2: hit_tp = "TP2"
-                elif low <= tp1: hit_tp = "TP1"
-                if high >= sl: hit_sl = True
-                
-            if hit_tp:
-                status = f"Win ({hit_tp})"
-                conn.execute("UPDATE journal SET status=? WHERE id=?", (status, j_id))
-                conn.commit()
-                msg = f"🎯 **{sym} - {hit_tp} Hit!**\n\n"
-                if hit_tp == "TP1": msg += "💡 **نکته حرفه‌ای:** همین الان SL رو بیار روی نقطه ورود تا بدون ریسک بشی!"
-                await context.bot.send_message(chat_id=user_id, text=msg)
-            elif hit_sl:
-                conn.execute("UPDATE journal SET status='Loss' WHERE id=?", (j_id,))
-                conn.commit()
-                await context.bot.send_message(chat_id=user_id, text=f"❌ **{sym} - Stop Loss Hit!**")
-        except: pass
-    conn.close()
-
-async def daily_report_job(context: ContextTypes.DEFAULT_TYPE):
-    conn = sqlite3.connect('bot_data.db')
-    c = conn.cursor()
-    c.execute("SELECT user_id FROM users")
-    users = c.fetchall()
-    for u in users:
-        uid = u[0]
-        today = datetime.now().strftime("%Y-%m-%d")
-        c.execute("SELECT COUNT(*), SUM(CASE WHEN status LIKE 'Win%' THEN 1 ELSE 0 END) FROM journal WHERE user_id=? AND date LIKE ?", (uid, f"{today}%"))
-        total, wins = c.fetchone()
-        if total and total > 0:
-            msg = f"🌙 **Daily Report**\n\n📊 Trades today: {total}\n✅ Wins: {wins}\n📈 Win Rate: {(wins/total*100):.0f}%"
-            try: await context.bot.send_message(chat_id=uid, text=msg)
-            except: pass
-    conn.close()
-
-# ==========================================
-# بخش ۸: راه‌اندازی
+# بخش ۷: هندلر متن‌ها (State Machine)
 # ==========================================
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text
+    text = update.message.text.strip()
+    state = context.user_data.get('state')
+    
     if text == "🏠 منوی اصلی":
         await start(update, context)
         return
 
-    if context.user_data.get('note_j_id'):
+    # مدیریت استیت‌های ماشین حساب
+    if state == 'calc_balance':
+        try:
+            context.user_data['calc_bal'] = float(text.replace('$', '').replace(',', ''))
+            context.user_data['state'] = 'calc_risk'
+            await update.message.reply_text("✅ موجودی ثبت شد.\n\nلطفاً **درصد ریسک** خود را وارد کنید (مثلاً `1` برای ۱٪):")
+        except:
+            await update.message.reply_text("❌ لطفاً فقط عدد وارد کنید (مثلاً 1000).")
+    
+    elif state == 'calc_risk':
+        try:
+            context.user_data['calc_risk'] = float(text.replace('%', ''))
+            context.user_data['state'] = 'calc_sl'
+            await update.message.reply_text("✅ ریسک ثبت شد.\n\nلطفاً **حد ضرر (SL)** خود را به **پیپ** وارد کنید (مثلاً `20`):")
+        except:
+            await update.message.reply_text("❌ لطفاً فقط عدد وارد کنید (مثلاً 1).")
+
+    elif state == 'calc_sl':
+        try:
+            sl_pips = float(text)
+            bal = context.user_data['calc_bal']
+            risk = context.user_data['calc_risk']
+            
+            risk_amount = bal * (risk / 100)
+            lot = risk_amount / (sl_pips * 10) if sl_pips > 0 else 0
+            
+            msg = f"🧮 **نتیجه ماشین‌حساب:**\n\n"
+            msg += f"💵 سرمایه: `${bal}`\n⚠️ ریسک: `{risk}%` (معادل `${risk_amount:.2f}`)\n"
+            msg += f"🛑 حد ضرر: `{sl_pips} Pip`\n"
+            msg += f"━━━━━━━━━━━━━━━━\n"
+            msg += f"📊 **حجم پیشنهادی برای ورود:** `{lot:.2f} Lot`"
+            
+            context.user_data['state'] = None
+            await update.message.reply_text(msg, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت به منو", callback_data="menu_main")]]), parse_mode='Markdown')
+        except:
+            await update.message.reply_text("❌ لطفاً فقط عدد وارد کنید (مثلاً 20).")
+
+    # مدیریت استیت‌های بک‌تست
+    elif state == 'bt_balance':
+        try:
+            context.user_data['bt_init_bal'] = float(text.replace('$', '').replace(',', ''))
+            context.user_data['state'] = 'bt_risk'
+            await update.message.reply_text("✅ سرمایه اولیه ثبت شد.\n\nلطفاً **درصد ریسک در هر معامله** را وارد کنید (مثلاً `1`):")
+        except:
+            await update.message.reply_text("❌ لطفاً فقط عدد وارد کنید (مثلاً 200).")
+
+    elif state == 'bt_risk':
+        try:
+            context.user_data['bt_risk_pct'] = float(text.replace('%', ''))
+            context.user_data['state'] = None
+            
+            await update.message.reply_text("⏳ در حال شبیه‌سازی دیتای گذشته با پارامترهای شما...")
+            
+            symbol = context.user_data['bt_sym']
+            tf = context.user_data['bt_tf']
+            months = context.user_data['bt_months']
+            init_bal = context.user_data['bt_init_bal']
+            risk_pct = context.user_data['bt_risk_pct']
+            user_id = update.effective_user.id
+            
+            result = run_backtest(symbol, tf, months, "COMBINED", user_id, init_bal, risk_pct)
+            
+            if not result or "error" in result:
+                await update.message.reply_text(f"❌ خطا در بک‌تست: {result.get('error', 'داده کافی نیست')}")
+                return
+                
+            context.user_data['bt_data'] = result
+            kb = [
+                [InlineKeyboardButton("📋 مشاهده جزئیات معاملات", callback_data="btdetails_0")],
+                [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_main")]
+            ]
+            await update.message.reply_text(result['summary'], reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
+        except:
+            await update.message.reply_text("❌ لطفاً فقط عدد وارد کنید (مثلاً 1).")
+
+    # مدیریت یادداشت‌های ژورنال
+    elif context.user_data.get('note_j_id'):
         j_id = context.user_data['note_j_id']
         conn = sqlite3.connect('bot_data.db')
         conn.execute("UPDATE journal SET note=? WHERE id=?", (text, j_id))
@@ -931,6 +970,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data['note_j_id'] = None
         await update.message.reply_text("✅ Note saved!", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data=f"jrnl_{j_id}")]]))
 
+# ==========================================
+# بخش ۸: راه‌اندازی
+# ==========================================
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.user_data.get('photo_j_id'):
         j_id = context.user_data['photo_j_id']
