@@ -1,4 +1,4 @@
-import os
+iimport os
 import io
 import sqlite3
 import requests
@@ -499,47 +499,178 @@ def generate_chart(df, sd):
         buf.seek(0)
         plt.close(fig)
         return buf
-    except Exception as e:
-      import traceback
-      err_detail = traceback.format_exc()
-      print("Chart Err:", e)
-      return "ERROR", err_detail
-
-def generate_trade_chart(df, trade):
+def generate_chart(df, sd):
+    """نسخه پایدار: حتی اگر یک بخش خطا داد، بقیه چارت رسم میشه"""
     try:
-        idx = trade['idx']
-        start_idx = max(0, idx - 20)
-        end_idx = min(len(df), idx + 40)
-        slice_df = df.iloc[start_idx:end_idx].copy()
-        entry_pos = idx - start_idx 
+        # ─── استایل ───
+        mc = mpf.make_marketcolors(
+            up='#3b82f6', down='#9ca3af',
+            edge='inherit', wick='inherit'
+        )
+        s = mpf.make_mpf_style(
+            marketcolors=mc, gridstyle='-', y_on_right=True,
+            facecolor='white', edgecolor='white', figcolor='white',
+            gridcolor='#F0F0F0',
+            rc={'axes.labelcolor': 'black', 'xtick.color': 'black',
+                'ytick.color': 'black', 'font.size': 10}
+        )
 
-        mc = mpf.make_marketcolors(up='#3b82f6', down='#9ca3af', edge='inherit', wick='inherit')
-        s = mpf.make_mpf_style(marketcolors=mc, gridstyle='-', y_on_right=True, facecolor='white', edgecolor='white', figcolor='white', gridcolor='#F0F0F0', rc={'axes.labelcolor': 'black', 'xtick.color': 'black', 'ytick.color': 'black', 'font.size': 8})
+        # ─── آماده‌سازی دیتا (با پاکسازی ستون‌های اضافی) ───
+        plot_cols = ['Open', 'High', 'Low', 'Close']
+        if 'Volume' in df.columns and df['Volume'].notna().any() and (df['Volume'] != 0).any():
+            plot_cols.append('Volume')
 
-        fig, axes = mpf.plot(slice_df, type='candle', style=s, volume=False, returnfig=True, figsize=(8, 4))
+        n_plot = min(150, len(df))
+        plot_data = df[plot_cols].tail(n_plot).copy()
+        plot_data.index = pd.to_datetime(plot_data.index)
+
+        fig, axes = mpf.plot(
+            plot_data, type='candle', style=s,
+            volume=('Volume' in plot_cols),
+            returnfig=True, figsize=(14, 7),
+            scale_padding={'left': 0.1, 'right': 0.25, 'top': 1, 'bottom': 1},
+            xrotation=0
+        )
         ax = axes[0]
         ax.set_xticklabels([])
 
-        end_x_pos = len(slice_df) - 1
-        ax.plot([entry_pos, end_x_pos], [trade['entry'], trade['entry']], color='#FF9800', linestyle='--', linewidth=1.5)
-        ax.plot([entry_pos, end_x_pos], [trade['sl'], trade['sl']], color='#F44336', linestyle='--', linewidth=1.5)
-        
-        tp_colors = ['#4CAF50', '#4CAF50', '#4CAF50', '#8BC34A', '#8BC34A', '#CDDC39', '#CDDC39']
-        tps = [trade['tp1'], trade['tp2'], trade['tp3'], trade['tp4'], trade['tp5'], trade['tp6'], trade['tp7']]
-        
-        for i, tp in enumerate(tps):
-            if tp:
-                ax.plot([entry_pos, end_x_pos], [tp, tp], color=tp_colors[i], linestyle='--', linewidth=1.0)
+        # ─── محاسبه offset به‌درستی (رفع باگ len(df)<150) ───
+        offset = len(df) - n_plot
+        end_x = n_plot - 1
 
-        ax.plot([entry_pos, end_x_pos], [trade['exit'], trade['exit']], color='#2196F3', linestyle='-', linewidth=2.0)
+        def safe_x(idx):
+            """ایندکس رو به مختصات چارت تبدیل کن، اگه بیرونه None برگردون"""
+            x = idx - offset
+            if x < 0 or x > end_x:
+                return None
+            return x
 
+        # ─── OB ───
+        for ob in sd.get('obs', []):
+            try:
+                x = safe_x(ob['idx'])
+                if x is None:
+                    continue
+                y_bot, y_top = ob['zone']
+                if y_top <= y_bot:
+                    continue
+                ax.add_patch(patches.Rectangle(
+                    (x, y_bot), max(end_x - x, 1), y_top - y_bot,
+                    linewidth=0.8, edgecolor='black',
+                    facecolor='none', zorder=1
+                ))
+                ax.text(
+                    x + 1, (y_top + y_bot) / 2,
+                    f"OB ({ob['type']} - {ob['status']})",
+                    fontsize=8, color='black', ha='left', va='center', zorder=3
+                )
+            except Exception as e:
+                print("OB render skip:", e)
+
+        # ─── FVG ───
+        for fvg in sd.get('fvgs', []):
+            try:
+                x = safe_x(fvg['idx'])
+                if x is None:
+                    continue
+                y_bot, y_top = fvg['zone']
+                if y_top <= y_bot:
+                    continue
+                ax.add_patch(patches.Rectangle(
+                    (x, y_bot), max(end_x - x, 1), y_top - y_bot,
+                    linewidth=0.8, edgecolor='black',
+                    facecolor='none', zorder=1
+                ))
+                ax.text(
+                    x + 1, (y_top + y_bot) / 2,
+                    f"FVG ({fvg['status']})",
+                    fontsize=8, color='black', ha='left', va='center', zorder=3
+                )
+            except Exception as e:
+                print("FVG render skip:", e)
+
+        # ─── EQH/EQL ───
+        for eq in sd.get('eq_levels', []):
+            try:
+                s_x = safe_x(eq['start_idx'])
+                e_x = safe_x(eq['end_idx'])
+                if s_x is None or e_x is None:
+                    continue
+                if e_x <= s_x:
+                    e_x = end_x
+                ax.plot([s_x, e_x], [eq['level'], eq['level']],
+                        color='#9C27B0', linewidth=1.5, zorder=2)
+                ax.text(
+                    e_x, eq['level'], f" {eq['type']} ",
+                    fontsize=9, color='white',
+                    bbox=dict(facecolor='#9C27B0', edgecolor='none'),
+                    ha='right', va='bottom'
+                )
+            except Exception as e:
+                print("EQ render skip:", e)
+
+        # ─── BOS/CHoCH ───
+        bos = sd.get('bos')
+        if bos and isinstance(bos, dict) and 'level' in bos:
+            try:
+                ax.axhline(y=bos['level'], color=bos.get('color', '#00E676'),
+                           linestyle='-', linewidth=1.5, zorder=2)
+                ax.text(
+                    end_x, bos['level'], f" {bos.get('type', 'BOS')} ",
+                    fontsize=10, fontweight='bold', color='white',
+                    bbox=dict(facecolor=bos.get('color', '#00E676'), edgecolor='none'),
+                    ha='right', va='bottom'
+                )
+            except Exception as e:
+                print("BOS render skip:", e)
+
+        # ─── Entry / SL / TP ───
+        if sd.get('entry') is not None:
+            try:
+                tp_colors = ['#4CAF50', '#4CAF50', '#4CAF50',
+                             '#8BC34A', '#8BC34A', '#CDDC39', '#CDDC39']
+                lines = [
+                    ("E", sd.get('entry'), '#FF9800'),
+                    ("SL", sd.get('sl'), '#F44336'),
+                    ("TP1", sd.get('tp1'), tp_colors[0]),
+                    ("TP2", sd.get('tp2'), tp_colors[1]),
+                    ("TP3", sd.get('tp3'), tp_colors[2]),
+                    ("TP4", sd.get('tp4'), tp_colors[3]),
+                    ("TP5", sd.get('tp5'), tp_colors[4]),
+                    ("TP6", sd.get('tp6'), tp_colors[5]),
+                    ("TP7", sd.get('tp7'), tp_colors[6]),
+                ]
+                digits = sd.get('digits', 5)
+                for name, val, col in lines:
+                    if val is None:
+                        continue
+                    ax.axhline(y=val, color=col, linestyle='--',
+                               linewidth=1.2, zorder=2)
+                    ax.text(
+                        end_x, val, f" {name}: {val:.{digits}f} ",
+                        fontsize=9, color='white',
+                        bbox=dict(facecolor=col, edgecolor='none'),
+                        ha='right', va='bottom'
+                    )
+            except Exception as e:
+                print("Entry/SL/TP render skip:", e)
+
+        # ─── ذخیره ───
         buf = io.BytesIO()
-        plt.savefig(buf, dpi=150, bbox_inches='tight', facecolor=fig.get_facecolor())
+        fig.savefig(buf, dpi=200, bbox_inches='tight',
+                    facecolor=fig.get_facecolor())
         buf.seek(0)
         plt.close(fig)
         return buf
+
     except Exception as e:
-        print("Trade Chart Error:", e)
+        import traceback
+        print("Chart Err (outer):", e)
+        print(traceback.format_exc())
+        try:
+            plt.close('all')
+        except:
+            pass
         return None
 
 # ==========================================
