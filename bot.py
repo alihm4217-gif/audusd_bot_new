@@ -74,7 +74,7 @@ def get_economic_calendar():
         return f"⚠️ خطا در دریافت تقویم: {str(e)}"
 
 # ==========================================
-# بخش ۳: موتور تحلیل
+# بخش ۳: موتور تحلیل (زنده)
 # ==========================================
 def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=0):
     try:
@@ -109,7 +109,6 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
         df['TR'] = np.maximum(df['High'] - df['Low'], np.maximum(abs(df['High'] - df['Close'].shift()), abs(df['Low'] - df['Close'].shift())))
         df['ATR'] = df['TR'].rolling(window=14).mean()
         atr = df['ATR'].iloc[-1]
-        
         min_dist = 5.0 if "XAU" in symbol else 0.0010
 
         dxy_warning = ""
@@ -313,7 +312,6 @@ def generate_chart(df, sd):
             ax.text(end_x, bc['level'], f" {bc['type']} ", fontsize=10, fontweight='bold', color='white', bbox=dict(facecolor=bc['color'], edgecolor='none'), ha='right', va='bottom')
 
         if sd['entry']:
-            # تغییر رنگ TP ها برای تفکیک بهتر
             tp_colors = ['#4CAF50', '#4CAF50', '#4CAF50', '#8BC34A', '#8BC34A', '#CDDC39', '#CDDC39']
             for name, val, col in zip(["E", "SL", "TP1", "TP2", "TP3", "TP4", "TP5", "TP6", "TP7"], 
                                       [sd['entry'], sd['sl'], sd['tp1'], sd['tp2'], sd['tp3'], sd['tp4'], sd['tp5'], sd['tp6'], sd['tp7']], 
@@ -367,13 +365,51 @@ def generate_trade_chart(df, trade):
         return None
 
 # ==========================================
-# بخش ۵: بک‌تست (اصلاح تکرار و تی‌پی‌های بیشتر)
+# بخش ۵: بک‌تست (با منطق استراتژی‌ها و ضد تکرار)
 # ==========================================
 def calc_pips(symbol, entry, exit_price):
     diff = abs(entry - exit_price)
     if "XAU" in symbol: return diff * 10
     elif "JPY" in symbol: return diff * 100
     else: return diff * 10000
+
+def evaluate_strategy_backtest(df, i, strategy):
+    close = df['Close'].iloc[i]
+    atr = df['ATR'].iloc[i]
+    ema50 = df['EMA50'].iloc[i]
+    ema200 = df['EMA200'].iloc[i]
+    roll_high = df['RollHigh'].iloc[i]
+    roll_low = df['RollLow'].iloc[i]
+    
+    if pd.isna(roll_high) or pd.isna(roll_low) or pd.isna(atr): return None
+    
+    macro_trend = "BULLISH" if ema50 > ema200 else "BEARISH"
+    structure = "RANGING"
+    
+    if close > roll_high: structure = "BOS BULLISH"
+    elif close < roll_low: structure = "BOS BEARISH"
+    else: return None
+    
+    score = 0
+    reason = ""
+    
+    if strategy in ["SMC", "COMBINED"]:
+        if "BOS" in structure: score += 3
+        score += 2 # OB simplified for backtest speed
+    
+    if strategy in ["ICT", "COMBINED"]:
+        score += 2 # FVG simplified
+        
+    if strategy == "PROP":
+        if "BULLISH" in macro_trend and structure == "BOS BULLISH": score += 4; reason="Sweep + BOS"
+        elif "BEARISH" in macro_trend and structure == "BOS BEARISH": score += 4; reason="Sweep + BOS"
+    
+    if score >= 5:
+        if "BULLISH" in structure and macro_trend == "BULLISH":
+            return "BUY", close, atr, "BOS صعودی"
+        elif "BEARISH" in structure and macro_trend == "BEARISH":
+            return "SELL", close, atr, "BOS نزولی"
+    return None
 
 def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
     try:
@@ -402,7 +438,14 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
             df.set_index('opentime', inplace=True)
             
         df.rename(columns={'open': 'Open', 'high': 'High', 'low': 'Low', 'close': 'Close'}, inplace=True)
-        df['ATR'] = np.maximum(df['High'] - df['Low'], np.maximum(abs(df['High'] - df['Close'].shift()), abs(df['Low'] - df['Close'].shift()))).rolling(window=14).mean()
+        
+        # Pre-calculate for speed
+        df['TR'] = np.maximum(df['High'] - df['Low'], np.maximum(abs(df['High'] - df['Close'].shift()), abs(df['Low'] - df['Close'].shift())))
+        df['ATR'] = df['TR'].rolling(window=14).mean()
+        df['EMA50'] = df['Close'].ewm(span=50, adjust=False).mean()
+        df['EMA200'] = df['Close'].ewm(span=200, adjust=False).mean()
+        df['RollHigh'] = df['High'].rolling(window=30).max().shift(1)
+        df['RollLow'] = df['Low'].rolling(window=30).min().shift(1)
         
         trades = []
         settings = get_user_settings(user_id)
@@ -412,101 +455,68 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         current_balance = init_balance
         peak_balance = init_balance
         max_dd = 0.0
-        
-        skip_until_idx = 100 # متغیر برای جلوگیری از معاملات تکراری
+        skip_until_idx = 100
         
         for i in range(100, len(df)-5):
-            if i < skip_until_idx:
-                continue
-                
-            sub_df = df.iloc[:i]
-            current_close = sub_df['Close'].iloc[-1]
-            atr = sub_df['ATR'].iloc[-1]
+            if i < skip_until_idx: continue
             
-            recent_high = sub_df['High'].iloc[:-1].tail(30).max()
-            recent_low = sub_df['Low'].iloc[:-1].tail(30).min()
+            sig_data = evaluate_strategy_backtest(df, i, strategy)
+            if not sig_data: continue
             
-            reason = ""
-            entry = sl = 0
-            tp1 = tp2 = tp3 = tp4 = tp5 = tp6 = tp7 = 0
+            signal, entry, atr, reason = sig_data
+            sl_dist = max(atr * atr_mult, min_dist)
             
-            if current_close > recent_high:
-                entry = current_close
-                sl_dist = max(atr * atr_mult, min_dist)
+            if signal == "BUY":
                 sl = entry - sl_dist
                 risk = abs(entry - sl)
-                tp1 = entry + (risk * 2)
-                tp2 = entry + (risk * 3)
-                tp3 = entry + (risk * 4)
-                tp4 = entry + (risk * 5)
-                tp5 = entry + (risk * 6)
-                tp6 = entry + (risk * 7)
-                tp7 = entry + (risk * 8)
-                reason = "BOS صعودی + OB"
-                signal = "BUY"
-            elif current_close < recent_low:
-                entry = current_close
-                sl_dist = max(atr * atr_mult, min_dist)
+                tp1, tp2, tp3, tp4, tp5, tp6, tp7 = [entry + (risk * x) for x in [2,3,4,5,6,7,8]]
+            else:
                 sl = entry + sl_dist
                 risk = abs(entry - sl)
-                tp1 = entry - (risk * 2)
-                tp2 = entry - (risk * 3)
-                tp3 = entry - (risk * 4)
-                tp4 = entry - (risk * 5)
-                tp5 = entry - (risk * 6)
-                tp6 = entry - (risk * 7)
-                tp7 = entry - (risk * 8)
-                reason = "BOS نزولی + OB"
-                signal = "SELL"
-            else:
-                continue
+                tp1, tp2, tp3, tp4, tp5, tp6, tp7 = [entry - (risk * x) for x in [2,3,4,5,6,7,8]]
 
             future = df.iloc[i:i+500]
             current_sl = sl
             max_tp = 0
             outcome = "Time Exit"
             exit_price = future.iloc[-1]['Close'] if len(future) > 0 else entry
-            exit_idx = None
+            exit_step = 500 # ذخیره موقعیت به جای تایم استمپ
             
-            for idx, row in future.iterrows():
+            for step, (idx, row) in enumerate(future.iterrows()):
                 if signal == "BUY":
                     if row['Low'] <= current_sl:
                         outcome = "SL" if max_tp == 0 else "Breakeven"
                         exit_price = current_sl
-                        exit_idx = idx
+                        exit_step = step
                         break
-                    if row['High'] >= tp7: max_tp = 7; outcome="TP7"; exit_price=tp7; exit_idx = idx; break
-                    if row['High'] >= tp6: max_tp = 6; outcome="TP6"; exit_price=tp6; exit_idx = idx; break
-                    if row['High'] >= tp5: max_tp = 5; outcome="TP5"; exit_price=tp5; exit_idx = idx; break
-                    if row['High'] >= tp4: max_tp = 4; outcome="TP4"; exit_price=tp4; exit_idx = idx; break
-                    if row['High'] >= tp3: max_tp = 3; outcome="TP3"; exit_price=tp3; exit_idx = idx; break
+                    if row['High'] >= tp7: max_tp = 7; outcome="TP7"; exit_price=tp7; exit_step=step; break
+                    if row['High'] >= tp6: max_tp = 6; outcome="TP6"; exit_price=tp6; exit_step=step; break
+                    if row['High'] >= tp5: max_tp = 5; outcome="TP5"; exit_price=tp5; exit_step=step; break
+                    if row['High'] >= tp4: max_tp = 4; outcome="TP4"; exit_price=tp4; exit_step=step; break
+                    if row['High'] >= tp3: max_tp = 3; outcome="TP3"; exit_price=tp3; exit_step=step; break
                     if row['High'] >= tp2: 
                         max_tp = max(max_tp, 2)
-                        if current_sl != entry: 
-                            current_sl = entry 
+                        if current_sl != entry: current_sl = entry
                     if row['High'] >= tp1: max_tp = max(max_tp, 1)
                         
                 elif signal == "SELL":
                     if row['High'] >= current_sl:
                         outcome = "SL" if max_tp == 0 else "Breakeven"
                         exit_price = current_sl
-                        exit_idx = idx
+                        exit_step = step
                         break
-                    if row['Low'] <= tp7: max_tp = 7; outcome="TP7"; exit_price=tp7; exit_idx = idx; break
-                    if row['Low'] <= tp6: max_tp = 6; outcome="TP6"; exit_price=tp6; exit_idx = idx; break
-                    if row['Low'] <= tp5: max_tp = 5; outcome="TP5"; exit_price=tp5; exit_idx = idx; break
-                    if row['Low'] <= tp4: max_tp = 4; outcome="TP4"; exit_price=tp4; exit_idx = idx; break
-                    if row['Low'] <= tp3: max_tp = 3; outcome="TP3"; exit_price=tp3; exit_idx = idx; break
+                    if row['Low'] <= tp7: max_tp = 7; outcome="TP7"; exit_price=tp7; exit_step=step; break
+                    if row['Low'] <= tp6: max_tp = 6; outcome="TP6"; exit_price=tp6; exit_step=step; break
+                    if row['Low'] <= tp5: max_tp = 5; outcome="TP5"; exit_price=tp5; exit_step=step; break
+                    if row['Low'] <= tp4: max_tp = 4; outcome="TP4"; exit_price=tp4; exit_step=step; break
+                    if row['Low'] <= tp3: max_tp = 3; outcome="TP3"; exit_price=tp3; exit_step=step; break
                     if row['Low'] <= tp2: 
                         max_tp = max(max_tp, 2)
-                        if current_sl != entry: 
-                            current_sl = entry 
+                        if current_sl != entry: current_sl = entry
                     if row['Low'] <= tp1: max_tp = max(max_tp, 1)
 
-            if exit_idx is not None:
-                skip_until_idx = exit_idx + 1 # جلوگیری از معاملات تکراری
-            else:
-                skip_until_idx = i + 500 
+            # حل مشکل تایم استمپ: استفاده از i + exit_step
+            skip_until_idx = i + exit_step + 1 
 
             if outcome == "Time Exit":
                 pips = calc_pips(symbol, entry, exit_price)
@@ -522,8 +532,7 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
             profit_usd = (pips / sl_pips) * risk_amount
             current_balance += profit_usd
             
-            if current_balance > peak_balance:
-                peak_balance = current_balance
+            if current_balance > peak_balance: peak_balance = current_balance
             dd = (peak_balance - current_balance) / peak_balance * 100
             if dd > max_dd: max_dd = dd
 
@@ -542,7 +551,8 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         total = len(trades)
         win_rate = (wins / total * 100) if total > 0 else 0
         
-        summary = f"🧪 **گزارش بک‌تست {symbol} ({tf}) - {months} ماه**\n\n"
+        summary = f"🧪 **گزارش بک‌تست {symbol} ({tf}) - {months} ماه**\n"
+        summary += f"⚙️ **استراتژی:** {strategy}\n"
         summary += f"💰 **سرمایه اولیه:** `${init_balance}`\n"
         summary += f"💵 **سرمایه نهایی:** `${current_balance:.2f}`\n"
         summary += f"📉 **حداکثر افت (Max DD):** `{max_dd:.1f}%`\n"
@@ -562,7 +572,7 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         return {"error": str(e)}
 
 # ==========================================
-# بخش ۶: رابط کاربری (بدون تغییر)
+# بخش ۶: رابط کاربری
 # ==========================================
 def get_main_keyboard():
     return ReplyKeyboardMarkup([[KeyboardButton("🏠 منوی اصلی")]], resize_keyboard=True, is_persistent=True)
@@ -702,7 +712,7 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "menu_help":
         text = "📚 **راهنمای ربات:**\n\n"
         text += "🔹 **تحلیل:** جفت‌ارز و تایم‌فریم را انتخاب کنید.\n"
-        text += "🔹 **بک‌تست:** سرمایه و ریسک خود را وارد کنید تا گزارش دقیق بگیرید.\n"
+        text += "🔹 **بک‌تست:** جفت‌ارز، تایم‌فریم، استراتژی، سرمایه و ریسک را انتخاب کنید.\n"
         text += "🔹 **ژورنال:** سیگنال‌ها را ثبت و مدیریت کنید.\n"
         text += "🔹 **ماشین‌حساب:** حجم دقیق لات را بر اساس ریسک محاسبه کنید."
         await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="menu_main")]]), parse_mode='Markdown')
@@ -734,22 +744,34 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         symbol, tf = parts[1], parts[2]
         context.user_data['bt_tf'] = tf
         
+        kb = [
+            [InlineKeyboardButton("⚡ ICT", callback_data=f"bts_{symbol}_{tf}_ICT"), InlineKeyboardButton("🏛 SMC", callback_data=f"bts_{symbol}_{tf}_SMC")],
+            [InlineKeyboardButton("👑 ترکیبی", callback_data=f"bts_{symbol}_{tf}_COMBINED"), InlineKeyboardButton("🏦 پراپ", callback_data=f"bts_{symbol}_{tf}_PROP")],
+            [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_backtest")]
+        ]
+        await query.message.edit_text(f"⚙️ **استراتژی برای بک‌تست {symbol} ({tf}):**", reply_markup=InlineKeyboardMarkup(kb))
+        
+    elif data.startswith("bts_"):
+        parts = data.split("_")
+        symbol, tf, strat = parts[1], parts[2], parts[3]
+        context.user_data['bt_strat'] = strat
+        
         if tf == '5m':
             kb = [
-                [InlineKeyboardButton("۱ ماه گذشته", callback_data=f"btp_{symbol}_{tf}_1")], 
+                [InlineKeyboardButton("۱ ماه گذشته", callback_data=f"btp_{symbol}_{tf}_{strat}_1")], 
                 [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_backtest")]
             ]
             await query.message.edit_text(f"📅 بازه زمانی بک‌تست برای {symbol} ({tf}):\n(برای تایم ۵ دقیقه، حداکثر ۱ ماه مجاز است)", reply_markup=InlineKeyboardMarkup(kb))
         else:
             kb = [
-                [InlineKeyboardButton("۱ ماه گذشته", callback_data=f"btp_{symbol}_{tf}_1"), InlineKeyboardButton("۳ ماه گذشته", callback_data=f"btp_{symbol}_{tf}_3")], 
+                [InlineKeyboardButton("۱ ماه گذشته", callback_data=f"btp_{symbol}_{tf}_{strat}_1"), InlineKeyboardButton("۳ ماه گذشته", callback_data=f"btp_{symbol}_{tf}_{strat}_3")], 
                 [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_backtest")]
             ]
             await query.message.edit_text(f"📅 بازه زمانی بک‌تست برای {symbol} ({tf}):", reply_markup=InlineKeyboardMarkup(kb))
     
     elif data.startswith("btp_"):
         parts = data.split("_")
-        context.user_data['bt_months'] = int(parts[3])
+        context.user_data['bt_months'] = int(parts[4])
         context.user_data['state'] = 'bt_balance'
         await query.message.edit_text("💰 لطفاً **سرمایه اولیه** خود را به دلار وارد کنید (مثلاً `200`):", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 انصراف", callback_data="menu_backtest")]]))
         
@@ -1075,12 +1097,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             
             symbol = context.user_data['bt_sym']
             tf = context.user_data['bt_tf']
+            strat = context.user_data['bt_strat']
             months = context.user_data['bt_months']
             init_bal = context.user_data['bt_init_bal']
             risk_pct = context.user_data['bt_risk_pct']
             user_id = update.effective_user.id
             
-            result = run_backtest(symbol, tf, months, "COMBINED", user_id, init_bal, risk_pct)
+            result = run_backtest(symbol, tf, months, strat, user_id, init_bal, risk_pct)
             
             if not result or "error" in result:
                 await update.message.reply_text(f"❌ خطا در بک‌تست: {result.get('error', 'داده کافی نیست')}")
