@@ -501,7 +501,7 @@ def generate_chart(df, sd):
         return buf
 def generate_chart(df, sd):
     """نسخه پایدار: حتی اگر یک بخش خطا داد، بقیه چارت رسم میشه"""
-    try:
+    
         # ─── استایل ───
         mc = mpf.make_marketcolors(
             up='#3b82f6', down='#9ca3af',
