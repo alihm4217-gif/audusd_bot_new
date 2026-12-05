@@ -367,7 +367,7 @@ def generate_trade_chart(df, trade):
         return None
 
 # ==========================================
-# بخش ۵: بک‌تست (اصلاح منطق و کول‌داون)
+# بخش ۵: بک‌تست (با منطق اصلاح‌شده و استاپ پشت OB)
 # ==========================================
 def calc_pips_signed(symbol, entry, exit_price, signal):
     multiplier = 1
@@ -459,6 +459,19 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
             score = 0
             reason = ""
             
+            # Find latest OB for SL placement
+            latest_ob_low = np.nan
+            latest_ob_high = np.nan
+            for k in range(i-1, max(0, i-50), -1):
+                if structure == "BOS BULLISH":
+                    if df['Close'].iloc[k] < df['Open'].iloc[k] and (df['Close'].iloc[k+1] - df['Open'].iloc[k+1]) > (df['ATR'].iloc[k] * 1.2):
+                        latest_ob_low = df['Low'].iloc[k]
+                        break
+                elif structure == "BOS BEARISH":
+                    if df['Close'].iloc[k] > df['Open'].iloc[k] and (df['Open'].iloc[k+1] - df['Close'].iloc[k+1]) > (df['ATR'].iloc[k] * 1.2):
+                        latest_ob_high = df['High'].iloc[k]
+                        break
+            
             if strategy in ["SMC", "COMBINED"]:
                 if "BOS" in structure: score += 3
                 score += 2
@@ -468,21 +481,15 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                 
             if strategy == "PROP":
                 if "BULLISH" in macro_trend and structure == "BOS BULLISH":
+                    score += 4; reason = "BOS + Trend"
                     recent_lows = df['Low'].iloc[max(0, i-20):i+1]
                     if not pd.isna(a_low) and recent_lows.min() < a_low:
-                        score += 7
-                        reason = "Sweep Asian Low + BOS"
-                    else:
-                        score += 3
-                        reason = "BOS Only"
+                        score += 3; reason = "Sweep Asian Low + BOS"
                 elif "BEARISH" in macro_trend and structure == "BOS BEARISH":
+                    score += 4; reason = "BOS + Trend"
                     recent_highs = df['High'].iloc[max(0, i-20):i+1]
                     if not pd.isna(a_high) and recent_highs.max() > a_high:
-                        score += 7
-                        reason = "Sweep Asian High + BOS"
-                    else:
-                        score += 3
-                        reason = "BOS Only"
+                        score += 3; reason = "Sweep Asian High + BOS"
             
             if score >= 5:
                 if "BULLISH" in structure and macro_trend == "BULLISH":
@@ -492,15 +499,24 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                 else: continue
                 
                 entry = close
-                sl_dist = max(atr * atr_mult, min_dist)
+                
+                # SL Logic: Behind OB if found, else ATR
+                if signal == "BUY":
+                    if not pd.isna(latest_ob_low):
+                        sl = latest_ob_low - min_dist
+                    else:
+                        sl = entry - max(atr * atr_mult, min_dist)
+                else:
+                    if not pd.isna(latest_ob_high):
+                        sl = latest_ob_high + min_dist
+                    else:
+                        sl = entry + max(atr * atr_mult, min_dist)
+                        
+                risk = abs(entry - sl)
                 
                 if signal == "BUY":
-                    sl = entry - sl_dist
-                    risk = abs(entry - sl)
                     tp1, tp2, tp3, tp4, tp5, tp6, tp7 = [entry + (risk * x) for x in [2,3,4,5,6,7,8]]
                 else:
-                    sl = entry + sl_dist
-                    risk = abs(entry - sl)
                     tp1, tp2, tp3, tp4, tp5, tp6, tp7 = [entry - (risk * x) for x in [2,3,4,5,6,7,8]]
 
                 future = df.iloc[i:i+forward_limit]
