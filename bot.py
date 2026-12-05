@@ -1027,7 +1027,6 @@ async def show_bt_details(query, context, page):
         kb.append(nav_buttons)
     kb.append([InlineKeyboardButton("🔙 بازگشت به آمار", callback_data="menu_backtest")])
     
-    try:
         await query.message.edit_text(msg, reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
         
         for i in range(start_idx, end_idx):
