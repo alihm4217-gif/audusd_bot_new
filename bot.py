@@ -1032,8 +1032,11 @@ async def show_bt_details(query, context, page):
         
         for i in range(start_idx, end_idx):
             t = trades[i]
-            chart_buf = generate_trade_chart(df, t)
-            if chart_buf:
+            chart = generate_chart(df, sd)
+if chart and not isinstance(chart, str):
+    await query.message.reply_photo(photo=chart)
+elif isinstance(chart, str):
+    await query.message.reply_text(f"⚠️ خطای چارت:\n```\n{chart[-1000:]}\n```", parse_mode='Markdown')
                 caption = f"📈 {t['signal']} | {t['outcome']} | Pips: {t['pips']:.1f}"
                 await context.bot.send_photo(chat_id=query.message.chat_id, photo=chart_buf, caption=caption)
                 
