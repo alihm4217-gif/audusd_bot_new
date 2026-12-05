@@ -228,7 +228,7 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
             
             if not reasons: reasons.append("شرایط پراپ فراهم نیست")
 
-        signal, entry, sl, tp1, tp2, tp3, tp4, tp5 = "WAIT (منتظر بمانید)", None, None, None, None, None, None, None
+        signal, entry, sl, tp1, tp2, tp3, tp4, tp5, tp6, tp7 = "WAIT (منتظر بمانید)", None, None, None, None, None, None, None, None, None
         
         if score >= 6 or (strategy == "PROP" and score >= 6):
             if "BULLISH" in structure and macro_trend == "BULLISH":
@@ -250,16 +250,20 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
                     tp3 = entry + (risk * 4)
                     tp4 = entry + (risk * 5)
                     tp5 = entry + (risk * 6)
+                    tp6 = entry + (risk * 7)
+                    tp7 = entry + (risk * 8)
                 else:
                     tp1 = entry - (risk * 2)
                     tp2 = entry - (risk * 3)
                     tp3 = entry - (risk * 4)
                     tp4 = entry - (risk * 5)
                     tp5 = entry - (risk * 6)
+                    tp6 = entry - (risk * 7)
+                    tp7 = entry - (risk * 8)
 
         return df, {
             "signal": signal, "entry": entry, "sl": sl, 
-            "tp1": tp1, "tp2": tp2, "tp3": tp3, "tp4": tp4, "tp5": tp5, 
+            "tp1": tp1, "tp2": tp2, "tp3": tp3, "tp4": tp4, "tp5": tp5, "tp6": tp6, "tp7": tp7, 
             "current_price": current_close,
             "obs": obs, "fvgs": fvgs, "bos": bos_choch, "trend": macro_trend, "eq_levels": eq_levels,
             "score": score, "reasons": reasons, "digits": digits, "dxy_warning": dxy_warning,
@@ -309,9 +313,14 @@ def generate_chart(df, sd):
             ax.text(end_x, bc['level'], f" {bc['type']} ", fontsize=10, fontweight='bold', color='white', bbox=dict(facecolor=bc['color'], edgecolor='none'), ha='right', va='bottom')
 
         if sd['entry']:
-            for name, val, col in zip(["E", "SL", "TP1", "TP2", "TP3", "TP4", "TP5"], [sd['entry'], sd['sl'], sd['tp1'], sd['tp2'], sd['tp3'], sd['tp4'], sd['tp5']], ['#FF9800', '#F44336', '#4CAF50', '#4CAF50', '#4CAF50', '#4CAF50', '#4CAF50']):
-                ax.axhline(y=val, color=col, linestyle='--', linewidth=1.2, zorder=2)
-                ax.text(end_x, val, f" {name}: {val:.{sd['digits']}f} ", fontsize=9, color='white', bbox=dict(facecolor=col, edgecolor='none'), ha='right', va='bottom')
+            # تغییر رنگ TP ها برای تفکیک بهتر
+            tp_colors = ['#4CAF50', '#4CAF50', '#4CAF50', '#8BC34A', '#8BC34A', '#CDDC39', '#CDDC39']
+            for name, val, col in zip(["E", "SL", "TP1", "TP2", "TP3", "TP4", "TP5", "TP6", "TP7"], 
+                                      [sd['entry'], sd['sl'], sd['tp1'], sd['tp2'], sd['tp3'], sd['tp4'], sd['tp5'], sd['tp6'], sd['tp7']], 
+                                      ['#FF9800', '#F44336'] + tp_colors):
+                if val is not None:
+                    ax.axhline(y=val, color=col, linestyle='--', linewidth=1.2, zorder=2)
+                    ax.text(end_x, val, f" {name}: {val:.{sd['digits']}f} ", fontsize=9, color='white', bbox=dict(facecolor=col, edgecolor='none'), ha='right', va='bottom')
 
         buf = io.BytesIO()
         plt.savefig(buf, dpi=200, bbox_inches='tight', facecolor=fig.get_facecolor())
@@ -336,16 +345,16 @@ def generate_trade_chart(df, trade):
         ax = axes[0]
         ax.set_xticklabels([])
 
-        # رسم خطوط ورود، حد ضرر و تارگت‌ها
         ax.axhline(y=trade['entry'], color='#FF9800', linestyle='--', linewidth=1.5)
         ax.axhline(y=trade['sl'], color='#F44336', linestyle='--', linewidth=1.5)
-        ax.axhline(y=trade['tp1'], color='#4CAF50', linestyle='--', linewidth=1.0)
-        ax.axhline(y=trade['tp2'], color='#4CAF50', linestyle='--', linewidth=1.0)
-        ax.axhline(y=trade['tp3'], color='#4CAF50', linestyle='--', linewidth=1.0)
-        ax.axhline(y=trade['tp4'], color='#4CAF50', linestyle='--', linewidth=1.0)
-        ax.axhline(y=trade['tp5'], color='#4CAF50', linestyle='--', linewidth=1.0)
+        
+        tp_colors = ['#4CAF50', '#4CAF50', '#4CAF50', '#8BC34A', '#8BC34A', '#CDDC39', '#CDDC39']
+        tps = [trade['tp1'], trade['tp2'], trade['tp3'], trade['tp4'], trade['tp5'], trade['tp6'], trade['tp7']]
+        
+        for i, tp in enumerate(tps):
+            if tp:
+                ax.axhline(y=tp, color=tp_colors[i], linestyle='--', linewidth=1.0)
 
-        # هایلایت کردن قیمت خروجی
         ax.axhline(y=trade['exit'], color='#2196F3', linestyle='-', linewidth=2.0)
 
         buf = io.BytesIO()
@@ -358,7 +367,7 @@ def generate_trade_chart(df, trade):
         return None
 
 # ==========================================
-# بخش ۵: بک‌تست (با منطق TP4/TP5 و Breakeven)
+# بخش ۵: بک‌تست (اصلاح تکرار و تی‌پی‌های بیشتر)
 # ==========================================
 def calc_pips(symbol, entry, exit_price):
     diff = abs(entry - exit_price)
@@ -404,7 +413,12 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         peak_balance = init_balance
         max_dd = 0.0
         
+        skip_until_idx = 100 # متغیر برای جلوگیری از معاملات تکراری
+        
         for i in range(100, len(df)-5):
+            if i < skip_until_idx:
+                continue
+                
             sub_df = df.iloc[:i]
             current_close = sub_df['Close'].iloc[-1]
             atr = sub_df['ATR'].iloc[-1]
@@ -414,7 +428,7 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
             
             reason = ""
             entry = sl = 0
-            tp1 = tp2 = tp3 = tp4 = tp5 = 0
+            tp1 = tp2 = tp3 = tp4 = tp5 = tp6 = tp7 = 0
             
             if current_close > recent_high:
                 entry = current_close
@@ -426,6 +440,8 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                 tp3 = entry + (risk * 4)
                 tp4 = entry + (risk * 5)
                 tp5 = entry + (risk * 6)
+                tp6 = entry + (risk * 7)
+                tp7 = entry + (risk * 8)
                 reason = "BOS صعودی + OB"
                 signal = "BUY"
             elif current_close < recent_low:
@@ -438,50 +454,63 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                 tp3 = entry - (risk * 4)
                 tp4 = entry - (risk * 5)
                 tp5 = entry - (risk * 6)
+                tp6 = entry - (risk * 7)
+                tp7 = entry - (risk * 8)
                 reason = "BOS نزولی + OB"
                 signal = "SELL"
             else:
                 continue
 
-            future = df.iloc[i:i+500] # بررسی 500 کندل آینده
+            future = df.iloc[i:i+500]
             current_sl = sl
             max_tp = 0
             outcome = "Time Exit"
             exit_price = future.iloc[-1]['Close'] if len(future) > 0 else entry
+            exit_idx = None
             
             for idx, row in future.iterrows():
                 if signal == "BUY":
                     if row['Low'] <= current_sl:
                         outcome = "SL" if max_tp == 0 else "Breakeven"
                         exit_price = current_sl
+                        exit_idx = idx
                         break
-                    if row['High'] >= tp5: max_tp = 5; outcome="TP5"; exit_price=tp5; break
-                    if row['High'] >= tp4: max_tp = 4; outcome="TP4"; exit_price=tp4; break
-                    if row['High'] >= tp3: max_tp = 3; outcome="TP3"; exit_price=tp3; break
+                    if row['High'] >= tp7: max_tp = 7; outcome="TP7"; exit_price=tp7; exit_idx = idx; break
+                    if row['High'] >= tp6: max_tp = 6; outcome="TP6"; exit_price=tp6; exit_idx = idx; break
+                    if row['High'] >= tp5: max_tp = 5; outcome="TP5"; exit_price=tp5; exit_idx = idx; break
+                    if row['High'] >= tp4: max_tp = 4; outcome="TP4"; exit_price=tp4; exit_idx = idx; break
+                    if row['High'] >= tp3: max_tp = 3; outcome="TP3"; exit_price=tp3; exit_idx = idx; break
                     if row['High'] >= tp2: 
                         max_tp = max(max_tp, 2)
                         if current_sl != entry: 
-                            current_sl = entry # انتقال استاپ به نقطه ورود بعد از TP2
+                            current_sl = entry 
                     if row['High'] >= tp1: max_tp = max(max_tp, 1)
                         
                 elif signal == "SELL":
                     if row['High'] >= current_sl:
                         outcome = "SL" if max_tp == 0 else "Breakeven"
                         exit_price = current_sl
+                        exit_idx = idx
                         break
-                    if row['Low'] <= tp5: max_tp = 5; outcome="TP5"; exit_price=tp5; break
-                    if row['Low'] <= tp4: max_tp = 4; outcome="TP4"; exit_price=tp4; break
-                    if row['Low'] <= tp3: max_tp = 3; outcome="TP3"; exit_price=tp3; break
+                    if row['Low'] <= tp7: max_tp = 7; outcome="TP7"; exit_price=tp7; exit_idx = idx; break
+                    if row['Low'] <= tp6: max_tp = 6; outcome="TP6"; exit_price=tp6; exit_idx = idx; break
+                    if row['Low'] <= tp5: max_tp = 5; outcome="TP5"; exit_price=tp5; exit_idx = idx; break
+                    if row['Low'] <= tp4: max_tp = 4; outcome="TP4"; exit_price=tp4; exit_idx = idx; break
+                    if row['Low'] <= tp3: max_tp = 3; outcome="TP3"; exit_price=tp3; exit_idx = idx; break
                     if row['Low'] <= tp2: 
                         max_tp = max(max_tp, 2)
                         if current_sl != entry: 
-                            current_sl = entry # انتقال استاپ به نقطه ورود بعد از TP2
+                            current_sl = entry 
                     if row['Low'] <= tp1: max_tp = max(max_tp, 1)
 
-            # محاسبه پیپ نهایی
+            if exit_idx is not None:
+                skip_until_idx = exit_idx + 1 # جلوگیری از معاملات تکراری
+            else:
+                skip_until_idx = i + 500 
+
             if outcome == "Time Exit":
                 pips = calc_pips(symbol, entry, exit_price)
-                if signal == "SELL": pips = -pips # جهت اصلاح پیپ برای فروش
+                if signal == "SELL": pips = -pips
             else:
                 pips = calc_pips(symbol, entry, exit_price)
                 if outcome in ["SL"]: pips = -pips
@@ -499,10 +528,10 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
             if dd > max_dd: max_dd = dd
 
             trades.append({
-                "idx": i, # برای پیدا کردن کندل در رسم چارت
+                "idx": i,
                 "date": df.index[i-1].strftime("%Y-%m-%d %H:%M"),
                 "signal": signal, "entry": entry, "sl": sl, 
-                "tp1": tp1, "tp2": tp2, "tp3": tp3, "tp4": tp4, "tp5": tp5, 
+                "tp1": tp1, "tp2": tp2, "tp3": tp3, "tp4": tp4, "tp5": tp5, "tp6": tp6, "tp7": tp7,
                 "exit": exit_price, "outcome": outcome, "pips": pips, "reason": reason,
                 "lot": lot, "profit_usd": profit_usd
             })
@@ -533,7 +562,7 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         return {"error": str(e)}
 
 # ==========================================
-# بخش ۶: رابط کاربری
+# بخش ۶: رابط کاربری (بدون تغییر)
 # ==========================================
 def get_main_keyboard():
     return ReplyKeyboardMarkup([[KeyboardButton("🏠 منوی اصلی")]], resize_keyboard=True, is_persistent=True)
@@ -549,8 +578,9 @@ def generate_message(sd):
     msg += f"━━━━━━━━━━━━━━━━━━━━━━\n🚦 **سیگنال:** {sd['signal']}\n"
     if sd['entry']:
         msg += f"📍 Entry: `{sd['entry']:.{sd['digits']}f}`\n🛑 SL: `{sd['sl']:.{sd['digits']}f}`\n"
-        msg += f"🎯 TP1: `{sd['tp1']:.{sd['digits']}f}` | TP2: `{sd['tp2']:.{sd['digits']}f}`\n"
-        msg += f"🎯 TP3: `{sd['tp3']:.{sd['digits']}f}` | TP4: `{sd['tp4']:.{sd['digits']}f}` | TP5: `{sd['tp5']:.{sd['digits']}f}`"
+        msg += f"🎯 TP1: `{sd['tp1']:.{sd['digits']}f}` | TP2: `{sd['tp2']:.{sd['digits']}f}` | TP3: `{sd['tp3']:.{sd['digits']}f}`\n"
+        msg += f"🎯 TP4: `{sd['tp4']:.{sd['digits']}f}` | TP5: `{sd['tp5']:.{sd['digits']}f}`\n"
+        msg += f"🎯 TP6: `{sd['tp6']:.{sd['digits']}f}` | TP7: `{sd['tp7']:.{sd['digits']}f}`"
     return msg
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -703,11 +733,19 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts = data.split("_")
         symbol, tf = parts[1], parts[2]
         context.user_data['bt_tf'] = tf
-        kb = [
-            [InlineKeyboardButton("۱ ماه گذشته", callback_data=f"btp_{symbol}_{tf}_1"), InlineKeyboardButton("۳ ماه گذشته", callback_data=f"btp_{symbol}_{tf}_3")], 
-            [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_backtest")]
-        ]
-        await query.message.edit_text(f"📅 بازه زمانی بک‌تست برای {symbol} ({tf}):", reply_markup=InlineKeyboardMarkup(kb))
+        
+        if tf == '5m':
+            kb = [
+                [InlineKeyboardButton("۱ ماه گذشته", callback_data=f"btp_{symbol}_{tf}_1")], 
+                [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_backtest")]
+            ]
+            await query.message.edit_text(f"📅 بازه زمانی بک‌تست برای {symbol} ({tf}):\n(برای تایم ۵ دقیقه، حداکثر ۱ ماه مجاز است)", reply_markup=InlineKeyboardMarkup(kb))
+        else:
+            kb = [
+                [InlineKeyboardButton("۱ ماه گذشته", callback_data=f"btp_{symbol}_{tf}_1"), InlineKeyboardButton("۳ ماه گذشته", callback_data=f"btp_{symbol}_{tf}_3")], 
+                [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_backtest")]
+            ]
+            await query.message.edit_text(f"📅 بازه زمانی بک‌تست برای {symbol} ({tf}):", reply_markup=InlineKeyboardMarkup(kb))
     
     elif data.startswith("btp_"):
         parts = data.split("_")
