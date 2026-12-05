@@ -74,7 +74,7 @@ def get_economic_calendar():
         return f"⚠️ خطا در دریافت تقویم: {str(e)}"
 
 # ==========================================
-# بخش ۳: موتور تحلیل (زنده - بدون تغییر)
+# بخش ۳: موتور تحلیل (زنده)
 # ==========================================
 def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=0):
     try:
@@ -272,7 +272,7 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
         return None, None, str(e)
 
 # ==========================================
-# بخش ۴: رسم چارت (بدون تغییر)
+# بخش ۴: رسم چارت
 # ==========================================
 def generate_chart(df, sd):
     try:
@@ -367,7 +367,7 @@ def generate_trade_chart(df, trade):
         return None
 
 # ==========================================
-# بخش ۵: بک‌تست (اصلاح کامل باگ‌ها و منطق ICT/PROP)
+# بخش ۵: بک‌تست (منطق State Machine بدون محدودیت زمانی)
 # ==========================================
 def calc_pips_signed(symbol, entry, exit_price, signal):
     multiplier = 1
@@ -425,162 +425,202 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         current_balance = init_balance
         peak_balance = init_balance
         max_dd = 0.0
-        skip_until_idx = 50
         
+        skip_until_idx = 50
+        state = 0 # 0: Search Sweep, 1: Wait BOS, 2: Wait OB Retrace
+        sweep_dir = None
+        ob_zone = None
+        sweep_low_level = 0
+        sweep_high_level = 0
+
         for i in range(50, len(df)-5):
-            if i < skip_until_idx: continue
+            if i < skip_until_idx: 
+                continue
             
             close = df['Close'].iloc[i]
             atr = df['ATR'].iloc[i]
             ema50 = df['EMA50'].iloc[i]
             ema200 = df['EMA200'].iloc[i]
             hour = df['Hour'].iloc[i]
-            a_high = df['High_asian'].iloc[i]
-            a_low = df['Low_asian'].iloc[i]
             
             if pd.isna(atr) or pd.isna(ema50) or pd.isna(ema200): continue
             
             trend = "BULLISH" if ema50 > ema200 else "BEARISH"
             
-            # پیدا کردن آخرین OB معتبر
-            ob_zone = None
-            for k in range(i-1, max(0, i-50), -1):
-                # Bullish OB
-                if df['Close'].iloc[k] < df['Open'].iloc[k] and (df['Close'].iloc[k+1] - df['Open'].iloc[k+1]) > (df['ATR'].iloc[k] * 1.2):
-                    ob_zone = (df['Low'].iloc[k], df['High'].iloc[k])
-                    break
-                # Bearish OB
-                if df['Close'].iloc[k] > df['Open'].iloc[k] and (df['Open'].iloc[k+1] - df['Close'].iloc[k+1]) > (df['ATR'].iloc[k] * 1.2):
-                    ob_zone = (df['Low'].iloc[k], df['High'].iloc[k])
-                    break
+            # ---------------- STATE MACHINE ----------------
             
-            signal = None
-            entry = close
-            sl = 0
-            reason = ""
-            
-            # منطق ورود ICT و SMC (برگشت به OB)
-            if strategy in ["ICT", "SMC", "COMBINED"]:
-                if trend == "BULLISH" and ob_zone and ob_zone[0] < close < ob_zone[1] + (atr * 0.5):
-                    signal = "BUY"
-                    sl = ob_zone[0] - 0.0002 # 2 پیپ زیر OB
-                    reason = "Retrace to OB"
-                elif trend == "BEARISH" and ob_zone and ob_zone[0] - (atr * 0.5) < close < ob_zone[1]:
-                    signal = "SELL"
-                    sl = ob_zone[1] + 0.0002 # 2 پیپ بالای OB
-                    reason = "Retrace to OB"
-            
-            # منطق ورود پراپ (Sweep + BOS + OB)
-            if strategy == "PROP":
-                if trend == "BULLISH" and not pd.isna(a_low) and 7 <= hour <= 16:
-                    swept = df['Low'].iloc[max(0, i-30):i].min() < a_low
-                    bos = close > df['High'].iloc[max(0, i-30):i].max()
-                    if swept and bos and ob_zone and ob_zone[0] < close < ob_zone[1] + (atr * 0.5):
-                        signal = "BUY"
-                        sl = ob_zone[0] - 0.0002
-                        reason = "Sweep + BOS + OB"
-                elif trend == "BEARISH" and not pd.isna(a_high) and 7 <= hour <= 16:
-                    swept = df['High'].iloc[max(0, i-30):i].max() > a_high
-                    bos = close < df['Low'].iloc[max(0, i-30):i].min()
-                    if swept and bos and ob_zone and ob_zone[0] - (atr * 0.5) < close < ob_zone[1]:
-                        signal = "SELL"
-                        sl = ob_zone[1] + 0.0002
-                        reason = "Sweep + BOS + OB"
-            
-            if not signal: continue
-            
-            # حداقل فاصله استاپ (2 پیپ)
-            min_pip = 0.0002 if "XAU" not in symbol else 0.2
-            if abs(entry - sl) < min_pip:
-                sl = entry - min_pip if signal == "BUY" else entry + min_pip
+            if state == 0:
+                # مرحله 1: شکار نقدینگی (Sweep)
+                recent_high = df['High'].iloc[max(0, i-30):i].max()
+                recent_low = df['Low'].iloc[max(0, i-30):i].min()
+                a_high = df['High_asian'].iloc[i]
+                a_low = df['Low_asian'].iloc[i]
                 
-            risk = abs(entry - sl)
-            
-            if signal == "BUY":
-                tp1, tp2, tp3, tp4, tp5, tp6, tp7 = [entry + (risk * x) for x in [2,3,4,5,6,7,8]]
-            else:
-                tp1, tp2, tp3, tp4, tp5, tp6, tp7 = [entry - (risk * x) for x in [2,3,4,5,6,7,8]]
-                
-            future = df.iloc[i:i+500]
-            current_sl = sl
-            max_tp = 0
-            exit_price = entry
-            exit_pos = len(future) - 1
-            hit = False
-            outcome = "Time Exit"
-            
-            for step in range(1, len(future)):
-                row = future.iloc[step]
-                
-                if (signal == "BUY" and row['Low'] <= current_sl) or (signal == "SELL" and row['High'] >= current_sl):
-                    exit_price = current_sl
-                    exit_pos = step
-                    hit = True
-                    if current_sl == entry and max_tp >= 2:
-                        outcome = "Breakeven"
+                if strategy == "PROP":
+                    if trend == "BULLISH" and not pd.isna(a_low):
+                        if df['Low'].iloc[i] < a_low and close > a_low:
+                            state = 1; sweep_dir = "BULLISH"; sweep_low_level = df['Low'].iloc[i]
+                    elif trend == "BEARISH" and not pd.isna(a_high):
+                        if df['High'].iloc[i] > a_high and close < a_high:
+                            state = 1; sweep_dir = "BEARISH"; sweep_high_level = df['High'].iloc[i]
+                else: # ICT, SMC, COMBINED
+                    if trend == "BULLISH":
+                        if df['Low'].iloc[i] < recent_low and close > recent_low:
+                            state = 1; sweep_dir = "BULLISH"; sweep_low_level = df['Low'].iloc[i]
+                    elif trend == "BEARISH":
+                        if df['High'].iloc[i] > recent_high and close < recent_high:
+                            state = 1; sweep_dir = "BEARISH"; sweep_high_level = df['High'].iloc[i]
+                            
+            elif state == 1:
+                # مرحله 2: انتظار برای BOS (بدون محدودیت زمانی)
+                if sweep_dir == "BULLISH":
+                    # اگر قیمت از کف شکار شده پایین‌تر رفت، ستاپ باطل میشه
+                    if close < sweep_low_level:
+                        state = 0
                     else:
-                        outcome = "SL"
-                    break
+                        recent_high = df['High'].iloc[max(0, i-30):i].max()
+                        if close > recent_high:
+                            state = 2
+                            # پیدا کردن OB (آخرین کندل نزولی قبل از BOS)
+                            for k in range(i-1, i-15, -1):
+                                if df['Close'].iloc[k] < df['Open'].iloc[k]:
+                                    ob_zone = (df['Low'].iloc[k], df['High'].iloc[k])
+                                    break
+                elif sweep_dir == "BEARISH":
+                    if close > sweep_high_level:
+                        state = 0
+                    else:
+                        recent_low = df['Low'].iloc[max(0, i-30):i].min()
+                        if close < recent_low:
+                            state = 2
+                            for k in range(i-1, i-15, -1):
+                                if df['Close'].iloc[k] > df['Open'].iloc[k]:
+                                    ob_zone = (df['Low'].iloc[k], df['High'].iloc[k])
+                                    break
+                                    
+            elif state == 2:
+                # مرحله 3: انتظار برگشت به OB
+                if sweep_dir == "BULLISH" and ob_zone:
+                    if df['Low'].iloc[i] <= ob_zone[1] and close > ob_zone[0]:
+                        # ورود به معامله!
+                        entry = close
+                        sl = ob_zone[0] - (0.2 if "XAU" in symbol else 0.0002)
+                        risk = abs(entry - sl)
+                        
+                        tp1, tp2, tp3, tp4, tp5, tp6, tp7 = [entry + (risk * x) for x in [2,3,4,5,6,7,8]]
+                        
+                        # شبیه‌سازی معامله
+                        future = df.iloc[i:i+500]
+                        current_sl = sl
+                        max_tp = 0
+                        exit_price = entry
+                        exit_pos = len(future) - 1
+                        hit = False
+                        outcome = "Time Exit"
+                        
+                        for step in range(1, len(future)):
+                            row = future.iloc[step]
+                            if row['Low'] <= current_sl:
+                                exit_price = current_sl; exit_pos = step; hit = True
+                                outcome = "Breakeven" if (current_sl == entry and max_tp >= 2) else "SL"
+                                break
+                            if row['High'] >= tp7: max_tp=7; exit_price=tp7; exit_pos=step; outcome="TP7"; hit=True; break
+                            if row['High'] >= tp6: max_tp=max(max_tp,6)
+                            if row['High'] >= tp5: max_tp=max(max_tp,5)
+                            if row['High'] >= tp4: max_tp=max(max_tp,4)
+                            if row['High'] >= tp3: max_tp=max(max_tp,3)
+                            if row['High'] >= tp2: max_tp=max(max_tp,2); current_sl = entry
+                            if row['High'] >= tp1: max_tp=max(max_tp,1)
+                            
+                        if not hit:
+                            if max_tp > 0:
+                                exit_price = [0, tp1, tp2, tp3, tp4, tp5, tp6, tp7][max_tp]
+                                outcome = f"TP{max_tp}"
+                            else:
+                                exit_price = future.iloc[-1]['Close']
+                                outcome = "Time Exit"
+                                
+                        skip_until_idx = i + exit_pos + 1
+                        state = 0 # ریست برای معامله بعدی
+                        
+                        pips = calc_pips_signed(symbol, entry, exit_price, "BUY")
+                        sl_pips = calc_pips_signed(symbol, entry, sl, "BUY")
+                        if sl_pips == 0: sl_pips = 1
+                        risk_amount = current_balance * (risk_pct / 100)
+                        lot = risk_amount / (abs(sl_pips) * 10) if sl_pips != 0 else 0
+                        profit_usd = (pips / abs(sl_pips)) * risk_amount
+                        current_balance += profit_usd
+                        if current_balance > peak_balance: peak_balance = current_balance
+                        dd = (peak_balance - current_balance) / peak_balance * 100
+                        if dd > max_dd: max_dd = dd
 
-                if signal == "BUY":
-                    if row['High'] >= tp7: max_tp = 7; exit_price = tp7; exit_pos = step; outcome = "TP7"; hit = True; break
-                    if row['High'] >= tp6: max_tp = 6
-                    if row['High'] >= tp5: max_tp = 5
-                    if row['High'] >= tp4: max_tp = 4
-                    if row['High'] >= tp3: max_tp = 3
-                    if row['High'] >= tp2:
-                        max_tp = max(max_tp, 2)
-                        current_sl = entry 
-                    if row['High'] >= tp1: max_tp = max(max_tp, 1)
-                elif signal == "SELL":
-                    if row['Low'] <= tp7: max_tp = 7; exit_price = tp7; exit_pos = step; outcome = "TP7"; hit = True; break
-                    if row['Low'] <= tp6: max_tp = 6
-                    if row['Low'] <= tp5: max_tp = 5
-                    if row['Low'] <= tp4: max_tp = 4
-                    if row['Low'] <= tp3: max_tp = 3
-                    if row['Low'] <= tp2:
-                        max_tp = max(max_tp, 2)
-                        current_sl = entry 
-                    if row['Low'] <= tp1: max_tp = max(max_tp, 1)
+                        trades.append({
+                            "idx": i, "date": df.index[i-1].strftime("%Y-%m-%d %H:%M"),
+                            "signal": "BUY", "entry": entry, "sl": sl, 
+                            "tp1": tp1, "tp2": tp2, "tp3": tp3, "tp4": tp4, "tp5": tp5, "tp6": tp6, "tp7": tp7,
+                            "exit": exit_price, "outcome": outcome, "pips": pips, "reason": "Sweep + BOS + OB",
+                            "lot": lot, "profit_usd": profit_usd
+                        })
+                        
+                elif sweep_dir == "BEARISH" and ob_zone:
+                    if df['High'].iloc[i] >= ob_zone[0] and close < ob_zone[1]:
+                        entry = close
+                        sl = ob_zone[1] + (0.2 if "XAU" in symbol else 0.0002)
+                        risk = abs(entry - sl)
+                        
+                        tp1, tp2, tp3, tp4, tp5, tp6, tp7 = [entry - (risk * x) for x in [2,3,4,5,6,7,8]]
+                        
+                        future = df.iloc[i:i+500]
+                        current_sl = sl
+                        max_tp = 0
+                        exit_price = entry
+                        exit_pos = len(future) - 1
+                        hit = False
+                        outcome = "Time Exit"
+                        
+                        for step in range(1, len(future)):
+                            row = future.iloc[step]
+                            if row['High'] >= current_sl:
+                                exit_price = current_sl; exit_pos = step; hit = True
+                                outcome = "Breakeven" if (current_sl == entry and max_tp >= 2) else "SL"
+                                break
+                            if row['Low'] <= tp7: max_tp=7; exit_price=tp7; exit_pos=step; outcome="TP7"; hit=True; break
+                            if row['Low'] <= tp6: max_tp=max(max_tp,6)
+                            if row['Low'] <= tp5: max_tp=max(max_tp,5)
+                            if row['Low'] <= tp4: max_tp=max(max_tp,4)
+                            if row['Low'] <= tp3: max_tp=max(max_tp,3)
+                            if row['Low'] <= tp2: max_tp=max(max_tp,2); current_sl = entry
+                            if row['Low'] <= tp1: max_tp=max(max_tp,1)
+                            
+                        if not hit:
+                            if max_tp > 0:
+                                exit_price = [0, tp1, tp2, tp3, tp4, tp5, tp6, tp7][max_tp]
+                                outcome = f"TP{max_tp}"
+                            else:
+                                exit_price = future.iloc[-1]['Close']
+                                outcome = "Time Exit"
+                                
+                        skip_until_idx = i + exit_pos + 1
+                        state = 0
+                        
+                        pips = calc_pips_signed(symbol, entry, exit_price, "SELL")
+                        sl_pips = calc_pips_signed(symbol, entry, sl, "SELL")
+                        if sl_pips == 0: sl_pips = 1
+                        risk_amount = current_balance * (risk_pct / 100)
+                        lot = risk_amount / (abs(sl_pips) * 10) if sl_pips != 0 else 0
+                        profit_usd = (pips / abs(sl_pips)) * risk_amount
+                        current_balance += profit_usd
+                        if current_balance > peak_balance: peak_balance = current_balance
+                        dd = (peak_balance - current_balance) / peak_balance * 100
+                        if dd > max_dd: max_dd = dd
 
-            if not hit:
-                if max_tp > 0:
-                    exit_price = [0, tp1, tp2, tp3, tp4, tp5, tp6, tp7][max_tp]
-                    outcome = f"TP{max_tp}"
-                else:
-                    exit_price = future.iloc[-1]['Close']
-                    outcome = "Time Exit"
-
-            # جلوگیری از معاملات تکراری (فقط به اندازه طول معامله صبر میکنه)
-            if outcome.startswith("TP") or outcome == "Breakeven":
-                skip_until_idx = i + exit_pos + 1
-            elif outcome == "SL":
-                skip_until_idx = i + exit_pos + 5 
-            else:
-                skip_until_idx = i + exit_pos + 1
-
-            pips = calc_pips_signed(symbol, entry, exit_price, signal)
-            sl_pips = calc_pips_signed(symbol, entry, sl, signal)
-            if sl_pips == 0: sl_pips = 1
-            
-            risk_amount = current_balance * (risk_pct / 100)
-            lot = risk_amount / (abs(sl_pips) * 10) if sl_pips != 0 else 0
-            
-            profit_usd = (pips / abs(sl_pips)) * risk_amount
-            current_balance += profit_usd
-            
-            if current_balance > peak_balance: peak_balance = current_balance
-            dd = (peak_balance - current_balance) / peak_balance * 100
-            if dd > max_dd: max_dd = dd
-
-            trades.append({
-                "idx": i,
-                "date": df.index[i-1].strftime("%Y-%m-%d %H:%M"),
-                "signal": signal, "entry": entry, "sl": sl, 
-                "tp1": tp1, "tp2": tp2, "tp3": tp3, "tp4": tp4, "tp5": tp5, "tp6": tp6, "tp7": tp7,
-                "exit": exit_price, "outcome": outcome, "pips": pips, "reason": reason,
-                "lot": lot, "profit_usd": profit_usd
-            })
+                        trades.append({
+                            "idx": i, "date": df.index[i-1].strftime("%Y-%m-%d %H:%M"),
+                            "signal": "SELL", "entry": entry, "sl": sl, 
+                            "tp1": tp1, "tp2": tp2, "tp3": tp3, "tp4": tp4, "tp5": tp5, "tp6": tp6, "tp7": tp7,
+                            "exit": exit_price, "outcome": outcome, "pips": pips, "reason": "Sweep + BOS + OB",
+                            "lot": lot, "profit_usd": profit_usd
+                        })
                 
         wins = sum(1 for t in trades if "TP" in t['outcome'])
         losses = sum(1 for t in trades if t['outcome'] == "SL")
