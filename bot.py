@@ -335,6 +335,7 @@ def generate_trade_chart(df, trade):
         start_idx = max(0, idx - 20)
         end_idx = min(len(df), idx + 40)
         slice_df = df.iloc[start_idx:end_idx].copy()
+        entry_pos = idx - start_idx # موقعیت کندل ورود در چارت برش خورده
 
         mc = mpf.make_marketcolors(up='#3b82f6', down='#9ca3af', edge='inherit', wick='inherit')
         s = mpf.make_mpf_style(marketcolors=mc, gridstyle='-', y_on_right=True, facecolor='white', edgecolor='white', figcolor='white', gridcolor='#F0F0F0', rc={'axes.labelcolor': 'black', 'xtick.color': 'black', 'ytick.color': 'black', 'font.size': 8})
@@ -343,17 +344,19 @@ def generate_trade_chart(df, trade):
         ax = axes[0]
         ax.set_xticklabels([])
 
-        ax.axhline(y=trade['entry'], color='#FF9800', linestyle='--', linewidth=1.5)
-        ax.axhline(y=trade['sl'], color='#F44336', linestyle='--', linewidth=1.5)
+        # خطوط از نقطه ورود به بعد
+        end_x_pos = len(slice_df) - 1
+        ax.plot([entry_pos, end_x_pos], [trade['entry'], trade['entry']], color='#FF9800', linestyle='--', linewidth=1.5)
+        ax.plot([entry_pos, end_x_pos], [trade['sl'], trade['sl']], color='#F44336', linestyle='--', linewidth=1.5)
         
         tp_colors = ['#4CAF50', '#4CAF50', '#4CAF50', '#8BC34A', '#8BC34A', '#CDDC39', '#CDDC39']
         tps = [trade['tp1'], trade['tp2'], trade['tp3'], trade['tp4'], trade['tp5'], trade['tp6'], trade['tp7']]
         
         for i, tp in enumerate(tps):
             if tp:
-                ax.axhline(y=tp, color=tp_colors[i], linestyle='--', linewidth=1.0)
+                ax.plot([entry_pos, end_x_pos], [tp, tp], color=tp_colors[i], linestyle='--', linewidth=1.0)
 
-        ax.axhline(y=trade['exit'], color='#2196F3', linestyle='-', linewidth=2.0)
+        ax.plot([entry_pos, end_x_pos], [trade['exit'], trade['exit']], color='#2196F3', linestyle='-', linewidth=2.0)
 
         buf = io.BytesIO()
         plt.savefig(buf, dpi=150, bbox_inches='tight', facecolor=fig.get_facecolor())
@@ -365,13 +368,18 @@ def generate_trade_chart(df, trade):
         return None
 
 # ==========================================
-# بخش ۵: بک‌تست (با منطق استراتژی‌ها و ضد تکرار)
+# بخش ۵: بک‌تست (با منطق جدید و بدون باگ)
 # ==========================================
-def calc_pips(symbol, entry, exit_price):
-    diff = abs(entry - exit_price)
-    if "XAU" in symbol: return diff * 10
-    elif "JPY" in symbol: return diff * 100
-    else: return diff * 10000
+def calc_pips_signed(symbol, entry, exit_price, signal):
+    multiplier = 1
+    if "XAU" in symbol: multiplier = 10
+    elif "JPY" in symbol: multiplier = 100
+    else: multiplier = 10000
+
+    if signal == "BUY":
+        return (exit_price - entry) * multiplier
+    else:
+        return (entry - exit_price) * multiplier
 
 def evaluate_strategy_backtest(df, i, strategy):
     close = df['Close'].iloc[i]
@@ -395,7 +403,7 @@ def evaluate_strategy_backtest(df, i, strategy):
     
     if strategy in ["SMC", "COMBINED"]:
         if "BOS" in structure: score += 3
-        score += 2 # OB simplified for backtest speed
+        score += 2 # OB simplified
     
     if strategy in ["ICT", "COMBINED"]:
         score += 2 # FVG simplified
@@ -477,59 +485,72 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
 
             future = df.iloc[i:i+500]
             current_sl = sl
-            max_tp = 0
-            outcome = "Time Exit"
-            exit_price = future.iloc[-1]['Close'] if len(future) > 0 else entry
-            exit_step = 500 # ذخیره موقعیت به جای تایم استمپ
+            max_tp_reached = 0
+            exit_price = entry
+            exit_idx = i + 499 # Default to max limit
             
             for step, (idx, row) in enumerate(future.iterrows()):
+                if step == 0: continue # Skip entry candle
+                
+                # Check SL
+                if (signal == "BUY" and row['Low'] <= current_sl) or (signal == "SELL" and row['High'] >= current_sl):
+                    if max_tp_reached == 0:
+                        exit_price = current_sl
+                        exit_idx = idx
+                        break # Break only on SL (if no TP was hit)
+                    # If max_tp > 0, it's a breakeven, but we let it run if we want more TPs? No, standard is break at BE SL.
+                    elif max_tp_reached > 0:
+                         exit_price = current_sl
+                         exit_idx = idx
+                         break
+
+                # Check TPs (Don't break, just record max)
                 if signal == "BUY":
-                    if row['Low'] <= current_sl:
-                        outcome = "SL" if max_tp == 0 else "Breakeven"
-                        exit_price = current_sl
-                        exit_step = step
-                        break
-                    if row['High'] >= tp7: max_tp = 7; outcome="TP7"; exit_price=tp7; exit_step=step; break
-                    if row['High'] >= tp6: max_tp = 6; outcome="TP6"; exit_price=tp6; exit_step=step; break
-                    if row['High'] >= tp5: max_tp = 5; outcome="TP5"; exit_price=tp5; exit_step=step; break
-                    if row['High'] >= tp4: max_tp = 4; outcome="TP4"; exit_price=tp4; exit_step=step; break
-                    if row['High'] >= tp3: max_tp = 3; outcome="TP3"; exit_price=tp3; exit_step=step; break
-                    if row['High'] >= tp2: 
-                        max_tp = max(max_tp, 2)
-                        if current_sl != entry: current_sl = entry
-                    if row['High'] >= tp1: max_tp = max(max_tp, 1)
-                        
+                    if row['High'] >= tp7: max_tp_reached = max(max_tp_reached, 7)
+                    if row['High'] >= tp6: max_tp_reached = max(max_tp_reached, 6)
+                    if row['High'] >= tp5: max_tp_reached = max(max_tp_reached, 5)
+                    if row['High'] >= tp4: max_tp_reached = max(max_tp_reached, 4)
+                    if row['High'] >= tp3: max_tp_reached = max(max_tp_reached, 3)
+                    if row['High'] >= tp2:
+                        max_tp_reached = max(max_tp_reached, 2)
+                        current_sl = entry # Move to Breakeven after TP2
+                    if row['High'] >= tp1: max_tp_reached = max(max_tp_reached, 1)
                 elif signal == "SELL":
-                    if row['High'] >= current_sl:
-                        outcome = "SL" if max_tp == 0 else "Breakeven"
-                        exit_price = current_sl
-                        exit_step = step
-                        break
-                    if row['Low'] <= tp7: max_tp = 7; outcome="TP7"; exit_price=tp7; exit_step=step; break
-                    if row['Low'] <= tp6: max_tp = 6; outcome="TP6"; exit_price=tp6; exit_step=step; break
-                    if row['Low'] <= tp5: max_tp = 5; outcome="TP5"; exit_price=tp5; exit_step=step; break
-                    if row['Low'] <= tp4: max_tp = 4; outcome="TP4"; exit_price=tp4; exit_step=step; break
-                    if row['Low'] <= tp3: max_tp = 3; outcome="TP3"; exit_price=tp3; exit_step=step; break
-                    if row['Low'] <= tp2: 
-                        max_tp = max(max_tp, 2)
-                        if current_sl != entry: current_sl = entry
-                    if row['Low'] <= tp1: max_tp = max(max_tp, 1)
+                    if row['Low'] <= tp7: max_tp_reached = max(max_tp_reached, 7)
+                    if row['Low'] <= tp6: max_tp_reached = max(max_tp_reached, 6)
+                    if row['Low'] <= tp5: max_tp_reached = max(max_tp_reached, 5)
+                    if row['Low'] <= tp4: max_tp_reached = max(max_tp_reached, 4)
+                    if row['Low'] <= tp3: max_tp_reached = max(max_tp_reached, 3)
+                    if row['Low'] <= tp2:
+                        max_tp_reached = max(max_tp_reached, 2)
+                        current_sl = entry # Move to Breakeven after TP2
+                    if row['Low'] <= tp1: max_tp_reached = max(max_tp_reached, 1)
 
-            # حل مشکل تایم استمپ: استفاده از i + exit_step
-            skip_until_idx = i + exit_step + 1 
-
-            if outcome == "Time Exit":
-                pips = calc_pips(symbol, entry, exit_price)
-                if signal == "SELL": pips = -pips
+            # Determine final outcome based on max_tp_reached and exit
+            if max_tp_reached > 0 and exit_price != current_sl: # Reached TPs but didn't hit SL
+                if signal == "BUY": exit_price = [0, tp1, tp2, tp3, tp4, tp5, tp6, tp7][max_tp_reached]
+                else: exit_price = [0, tp1, tp2, tp3, tp4, tp5, tp6, tp7][max_tp_reached]
+                outcome = f"TP{max_tp_reached}"
+            elif exit_price == current_sl and max_tp_reached > 0:
+                outcome = "Breakeven"
+            elif exit_price == current_sl and max_tp_reached == 0:
+                outcome = "SL"
             else:
-                pips = calc_pips(symbol, entry, exit_price)
-                if outcome in ["SL"]: pips = -pips
+                outcome = "Time Exit"
+                if len(future) > 0: exit_price = future.iloc[-1]['Close']
 
-            sl_pips = calc_pips(symbol, entry, sl)
+            # CRITICAL FIX: Skip only until trade exit
+            skip_until_idx = exit_idx + 1
+
+            pips = calc_pips_signed(symbol, entry, exit_price, signal)
+            sl_pips = calc_pips_signed(symbol, entry, sl, signal)
+            
+            if sl_pips == 0: sl_pips = 1 # Prevent division by zero
+            
             risk_amount = current_balance * (risk_pct / 100)
             lot = risk_amount / (sl_pips * 10) if sl_pips > 0 else 0
             
-            profit_usd = (pips / sl_pips) * risk_amount
+            profit_usd = (pips / abs(sl_pips)) * risk_amount
             current_balance += profit_usd
             
             if current_balance > peak_balance: peak_balance = current_balance
@@ -572,7 +593,7 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         return {"error": str(e)}
 
 # ==========================================
-# بخش ۶: رابط کاربری
+# بخش ۶: رابط کاربری (بدون تغییر)
 # ==========================================
 def get_main_keyboard():
     return ReplyKeyboardMarkup([[KeyboardButton("🏠 منوی اصلی")]], resize_keyboard=True, is_persistent=True)
