@@ -335,7 +335,7 @@ def generate_trade_chart(df, trade):
         start_idx = max(0, idx - 20)
         end_idx = min(len(df), idx + 40)
         slice_df = df.iloc[start_idx:end_idx].copy()
-        entry_pos = idx - start_idx # موقعیت کندل ورود در چارت برش خورده
+        entry_pos = idx - start_idx 
 
         mc = mpf.make_marketcolors(up='#3b82f6', down='#9ca3af', edge='inherit', wick='inherit')
         s = mpf.make_mpf_style(marketcolors=mc, gridstyle='-', y_on_right=True, facecolor='white', edgecolor='white', figcolor='white', gridcolor='#F0F0F0', rc={'axes.labelcolor': 'black', 'xtick.color': 'black', 'ytick.color': 'black', 'font.size': 8})
@@ -344,7 +344,6 @@ def generate_trade_chart(df, trade):
         ax = axes[0]
         ax.set_xticklabels([])
 
-        # خطوط از نقطه ورود به بعد
         end_x_pos = len(slice_df) - 1
         ax.plot([entry_pos, end_x_pos], [trade['entry'], trade['entry']], color='#FF9800', linestyle='--', linewidth=1.5)
         ax.plot([entry_pos, end_x_pos], [trade['sl'], trade['sl']], color='#F44336', linestyle='--', linewidth=1.5)
@@ -368,7 +367,7 @@ def generate_trade_chart(df, trade):
         return None
 
 # ==========================================
-# بخش ۵: بک‌تست (با منطق جدید و بدون باگ)
+# بخش ۵: بک‌تست (بدون باگ تاریخ و با منطق پراپ)
 # ==========================================
 def calc_pips_signed(symbol, entry, exit_price, signal):
     multiplier = 1
@@ -380,44 +379,6 @@ def calc_pips_signed(symbol, entry, exit_price, signal):
         return (exit_price - entry) * multiplier
     else:
         return (entry - exit_price) * multiplier
-
-def evaluate_strategy_backtest(df, i, strategy):
-    close = df['Close'].iloc[i]
-    atr = df['ATR'].iloc[i]
-    ema50 = df['EMA50'].iloc[i]
-    ema200 = df['EMA200'].iloc[i]
-    roll_high = df['RollHigh'].iloc[i]
-    roll_low = df['RollLow'].iloc[i]
-    
-    if pd.isna(roll_high) or pd.isna(roll_low) or pd.isna(atr): return None
-    
-    macro_trend = "BULLISH" if ema50 > ema200 else "BEARISH"
-    structure = "RANGING"
-    
-    if close > roll_high: structure = "BOS BULLISH"
-    elif close < roll_low: structure = "BOS BEARISH"
-    else: return None
-    
-    score = 0
-    reason = ""
-    
-    if strategy in ["SMC", "COMBINED"]:
-        if "BOS" in structure: score += 3
-        score += 2 # OB simplified
-    
-    if strategy in ["ICT", "COMBINED"]:
-        score += 2 # FVG simplified
-        
-    if strategy == "PROP":
-        if "BULLISH" in macro_trend and structure == "BOS BULLISH": score += 4; reason="Sweep + BOS"
-        elif "BEARISH" in macro_trend and structure == "BOS BEARISH": score += 4; reason="Sweep + BOS"
-    
-    if score >= 5:
-        if "BULLISH" in structure and macro_trend == "BULLISH":
-            return "BUY", close, atr, "BOS صعودی"
-        elif "BEARISH" in structure and macro_trend == "BEARISH":
-            return "SELL", close, atr, "BOS نزولی"
-    return None
 
 def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
     try:
@@ -455,6 +416,12 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         df['RollHigh'] = df['High'].rolling(window=30).max().shift(1)
         df['RollLow'] = df['Low'].rolling(window=30).min().shift(1)
         
+        # محاسبه رنج آسیا برای هر روز
+        df['Date'] = df.index.date
+        df['Hour'] = df.index.hour
+        asian_ranges = df[df['Hour'] < 7].groupby('Date').agg({'High': 'max', 'Low': 'min'})
+        df = df.join(asian_ranges, on='Date', rsuffix='_asian')
+        
         trades = []
         settings = get_user_settings(user_id)
         atr_mult = settings['atr_mult']
@@ -468,103 +435,137 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         for i in range(100, len(df)-5):
             if i < skip_until_idx: continue
             
-            sig_data = evaluate_strategy_backtest(df, i, strategy)
-            if not sig_data: continue
+            close = df['Close'].iloc[i]
+            atr = df['ATR'].iloc[i]
+            ema50 = df['EMA50'].iloc[i]
+            ema200 = df['EMA200'].iloc[i]
+            roll_high = df['RollHigh'].iloc[i]
+            roll_low = df['RollLow'].iloc[i]
+            hour = df['Hour'].iloc[i]
+            a_high = df['High_asian'].iloc[i]
+            a_low = df['Low_asian'].iloc[i]
             
-            signal, entry, atr, reason = sig_data
-            sl_dist = max(atr * atr_mult, min_dist)
+            if pd.isna(roll_high) or pd.isna(roll_low) or pd.isna(atr): continue
             
-            if signal == "BUY":
-                sl = entry - sl_dist
-                risk = abs(entry - sl)
-                tp1, tp2, tp3, tp4, tp5, tp6, tp7 = [entry + (risk * x) for x in [2,3,4,5,6,7,8]]
-            else:
-                sl = entry + sl_dist
-                risk = abs(entry - sl)
-                tp1, tp2, tp3, tp4, tp5, tp6, tp7 = [entry - (risk * x) for x in [2,3,4,5,6,7,8]]
-
-            future = df.iloc[i:i+500]
-            current_sl = sl
-            max_tp_reached = 0
-            exit_price = entry
-            exit_idx = i + 499 # Default to max limit
+            macro_trend = "BULLISH" if ema50 > ema200 else "BEARISH"
+            structure = "RANGING"
             
-            for step, (idx, row) in enumerate(future.iterrows()):
-                if step == 0: continue # Skip entry candle
+            if close > roll_high: structure = "BOS BULLISH"
+            elif close < roll_low: structure = "BOS BEARISH"
+            else: continue
+            
+            score = 0
+            reason = ""
+            
+            if strategy in ["SMC", "COMBINED"]:
+                if "BOS" in structure: score += 3
+                score += 2 # OB simplified
+            
+            if strategy in ["ICT", "COMBINED"]:
+                score += 2 # FVG simplified
                 
-                # Check SL
-                if (signal == "BUY" and row['Low'] <= current_sl) or (signal == "SELL" and row['High'] >= current_sl):
-                    if max_tp_reached == 0:
-                        exit_price = current_sl
-                        exit_idx = idx
-                        break # Break only on SL (if no TP was hit)
-                    # If max_tp > 0, it's a breakeven, but we let it run if we want more TPs? No, standard is break at BE SL.
-                    elif max_tp_reached > 0:
-                         exit_price = current_sl
-                         exit_idx = idx
-                         break
-
-                # Check TPs (Don't break, just record max)
+            if strategy == "PROP":
+                if "BULLISH" in macro_trend and structure == "BOS BULLISH": score += 4; reason="BOS + Trend"
+                elif "BEARISH" in macro_trend and structure == "BOS BEARISH": score += 4; reason="BOS + Trend"
+                
+                # Asian Sweep logic for Backtest
+                if not pd.isna(a_high) and not pd.isna(a_low) and 7 <= hour <= 16:
+                    if structure == "BOS BULLISH" and close > a_high:
+                        score += 3; reason = "Sweep Asian + BOS"
+                    elif structure == "BOS BEARISH" and close < a_low:
+                        score += 3; reason = "Sweep Asian + BOS"
+            
+            if score >= 5:
+                if "BULLISH" in structure and macro_trend == "BULLISH":
+                    signal = "BUY"
+                elif "BEARISH" in structure and macro_trend == "BEARISH":
+                    signal = "SELL"
+                else: continue
+                
+                entry = close
+                sl_dist = max(atr * atr_mult, min_dist)
+                
                 if signal == "BUY":
-                    if row['High'] >= tp7: max_tp_reached = max(max_tp_reached, 7)
-                    if row['High'] >= tp6: max_tp_reached = max(max_tp_reached, 6)
-                    if row['High'] >= tp5: max_tp_reached = max(max_tp_reached, 5)
-                    if row['High'] >= tp4: max_tp_reached = max(max_tp_reached, 4)
-                    if row['High'] >= tp3: max_tp_reached = max(max_tp_reached, 3)
-                    if row['High'] >= tp2:
-                        max_tp_reached = max(max_tp_reached, 2)
-                        current_sl = entry # Move to Breakeven after TP2
-                    if row['High'] >= tp1: max_tp_reached = max(max_tp_reached, 1)
-                elif signal == "SELL":
-                    if row['Low'] <= tp7: max_tp_reached = max(max_tp_reached, 7)
-                    if row['Low'] <= tp6: max_tp_reached = max(max_tp_reached, 6)
-                    if row['Low'] <= tp5: max_tp_reached = max(max_tp_reached, 5)
-                    if row['Low'] <= tp4: max_tp_reached = max(max_tp_reached, 4)
-                    if row['Low'] <= tp3: max_tp_reached = max(max_tp_reached, 3)
-                    if row['Low'] <= tp2:
-                        max_tp_reached = max(max_tp_reached, 2)
-                        current_sl = entry # Move to Breakeven after TP2
-                    if row['Low'] <= tp1: max_tp_reached = max(max_tp_reached, 1)
+                    sl = entry - sl_dist
+                    risk = abs(entry - sl)
+                    tp1, tp2, tp3, tp4, tp5, tp6, tp7 = [entry + (risk * x) for x in [2,3,4,5,6,7,8]]
+                else:
+                    sl = entry + sl_dist
+                    risk = abs(entry - sl)
+                    tp1, tp2, tp3, tp4, tp5, tp6, tp7 = [entry - (risk * x) for x in [2,3,4,5,6,7,8]]
 
-            # Determine final outcome based on max_tp_reached and exit
-            if max_tp_reached > 0 and exit_price != current_sl: # Reached TPs but didn't hit SL
-                if signal == "BUY": exit_price = [0, tp1, tp2, tp3, tp4, tp5, tp6, tp7][max_tp_reached]
-                else: exit_price = [0, tp1, tp2, tp3, tp4, tp5, tp6, tp7][max_tp_reached]
-                outcome = f"TP{max_tp_reached}"
-            elif exit_price == current_sl and max_tp_reached > 0:
-                outcome = "Breakeven"
-            elif exit_price == current_sl and max_tp_reached == 0:
-                outcome = "SL"
-            else:
-                outcome = "Time Exit"
-                if len(future) > 0: exit_price = future.iloc[-1]['Close']
+                future = df.iloc[i:i+500]
+                current_sl = sl
+                max_tp_reached = 0
+                exit_price = entry
+                exit_pos = 499 
+                
+                for step in range(1, 500):
+                    if i + step >= len(df): break
+                    row = df.iloc[i + step]
+                    
+                    if (signal == "BUY" and row['Low'] <= current_sl) or (signal == "SELL" and row['High'] >= current_sl):
+                        exit_price = current_sl
+                        exit_pos = step
+                        break 
 
-            # CRITICAL FIX: Skip only until trade exit
-            skip_until_idx = exit_idx + 1
+                    if signal == "BUY":
+                        if row['High'] >= tp7: max_tp_reached = max(max_tp_reached, 7)
+                        if row['High'] >= tp6: max_tp_reached = max(max_tp_reached, 6)
+                        if row['High'] >= tp5: max_tp_reached = max(max_tp_reached, 5)
+                        if row['High'] >= tp4: max_tp_reached = max(max_tp_reached, 4)
+                        if row['High'] >= tp3: max_tp_reached = max(max_tp_reached, 3)
+                        if row['High'] >= tp2:
+                            max_tp_reached = max(max_tp_reached, 2)
+                            current_sl = entry 
+                        if row['High'] >= tp1: max_tp_reached = max(max_tp_reached, 1)
+                    elif signal == "SELL":
+                        if row['Low'] <= tp7: max_tp_reached = max(max_tp_reached, 7)
+                        if row['Low'] <= tp6: max_tp_reached = max(max_tp_reached, 6)
+                        if row['Low'] <= tp5: max_tp_reached = max(max_tp_reached, 5)
+                        if row['Low'] <= tp4: max_tp_reached = max(max_tp_reached, 4)
+                        if row['Low'] <= tp3: max_tp_reached = max(max_tp_reached, 3)
+                        if row['Low'] <= tp2:
+                            max_tp_reached = max(max_tp_reached, 2)
+                            current_sl = entry 
+                        if row['Low'] <= tp1: max_tp_reached = max(max_tp_reached, 1)
 
-            pips = calc_pips_signed(symbol, entry, exit_price, signal)
-            sl_pips = calc_pips_signed(symbol, entry, sl, signal)
-            
-            if sl_pips == 0: sl_pips = 1 # Prevent division by zero
-            
-            risk_amount = current_balance * (risk_pct / 100)
-            lot = risk_amount / (sl_pips * 10) if sl_pips > 0 else 0
-            
-            profit_usd = (pips / abs(sl_pips)) * risk_amount
-            current_balance += profit_usd
-            
-            if current_balance > peak_balance: peak_balance = current_balance
-            dd = (peak_balance - current_balance) / peak_balance * 100
-            if dd > max_dd: max_dd = dd
+                if max_tp_reached > 0 and exit_price != current_sl:
+                    if signal == "BUY": exit_price = [0, tp1, tp2, tp3, tp4, tp5, tp6, tp7][max_tp_reached]
+                    else: exit_price = [0, tp1, tp2, tp3, tp4, tp5, tp6, tp7][max_tp_reached]
+                    outcome = f"TP{max_tp_reached}"
+                elif exit_price == current_sl and max_tp_reached > 0:
+                    outcome = "Breakeven"
+                elif exit_price == current_sl and max_tp_reached == 0:
+                    outcome = "SL"
+                else:
+                    outcome = "Time Exit"
+                    if len(future) > 0: exit_price = future.iloc[-1]['Close']
 
-            trades.append({
-                "idx": i,
-                "date": df.index[i-1].strftime("%Y-%m-%d %H:%M"),
-                "signal": signal, "entry": entry, "sl": sl, 
-                "tp1": tp1, "tp2": tp2, "tp3": tp3, "tp4": tp4, "tp5": tp5, "tp6": tp6, "tp7": tp7,
-                "exit": exit_price, "outcome": outcome, "pips": pips, "reason": reason,
-                "lot": lot, "profit_usd": profit_usd
-            })
+                skip_until_idx = i + exit_pos + 1
+
+                pips = calc_pips_signed(symbol, entry, exit_price, signal)
+                sl_pips = calc_pips_signed(symbol, entry, sl, signal)
+                if sl_pips == 0: sl_pips = 1
+                
+                risk_amount = current_balance * (risk_pct / 100)
+                lot = risk_amount / (abs(sl_pips) * 10) if sl_pips != 0 else 0
+                
+                profit_usd = (pips / abs(sl_pips)) * risk_amount
+                current_balance += profit_usd
+                
+                if current_balance > peak_balance: peak_balance = current_balance
+                dd = (peak_balance - current_balance) / peak_balance * 100
+                if dd > max_dd: max_dd = dd
+
+                trades.append({
+                    "idx": i,
+                    "date": df.index[i-1].strftime("%Y-%m-%d %H:%M"),
+                    "signal": signal, "entry": entry, "sl": sl, 
+                    "tp1": tp1, "tp2": tp2, "tp3": tp3, "tp4": tp4, "tp5": tp5, "tp6": tp6, "tp7": tp7,
+                    "exit": exit_price, "outcome": outcome, "pips": pips, "reason": reason,
+                    "lot": lot, "profit_usd": profit_usd
+                })
                 
         wins = sum(1 for t in trades if "TP" in t['outcome'])
         losses = sum(1 for t in trades if t['outcome'] == "SL")
@@ -593,7 +594,7 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         return {"error": str(e)}
 
 # ==========================================
-# بخش ۶: رابط کاربری (بدون تغییر)
+# بخش ۶: رابط کاربری
 # ==========================================
 def get_main_keyboard():
     return ReplyKeyboardMarkup([[KeyboardButton("🏠 منوی اصلی")]], resize_keyboard=True, is_persistent=True)
