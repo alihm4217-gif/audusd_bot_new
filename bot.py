@@ -662,9 +662,9 @@ def generate_chart(df, sd):
         return buf
 
     except Exception as e:
-    import traceback
-    print("Chart Err:", e)
-    return traceback.format_exc()
+        import traceback
+        print("Chart Err:", e)
+        return traceback.format_exc()
 
 # ==========================================
 # بخش ۵: بک‌تست (منطق State Machine بدون محدودیت زمانی)
