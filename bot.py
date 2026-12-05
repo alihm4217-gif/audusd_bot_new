@@ -500,8 +500,13 @@ def generate_chart(df, sd):
         plt.close(fig)
         return buf
     except Exception as e:
-        print("Chart Err:", e)
-        return None
+    import traceback
+    err_detail = traceback.format_exc()
+    print("Chart Err:", e)
+    # ✅ موقت: خطا رو تو فایل ذخیره کن
+    with open("chart_error.log", "w", encoding="utf-8") as f:
+        f.write(err_detail)
+    return None
 
 def generate_trade_chart(df, trade):
     try:
