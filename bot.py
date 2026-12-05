@@ -74,17 +74,183 @@ def get_economic_calendar():
         return f"⚠️ خطا در دریافت تقویم: {str(e)}"
 
 # ==========================================
-# بخش ۳: موتور تحلیل (زنده)
+# بخش ۳: موتور تحلیل (زنده) — نسخه اصلاح‌شده
 # ==========================================
+def _find_swings(df, lookback=5):
+    """پیدا کردن swing high/low واقعی (فراکتال)"""
+    highs = df['High'].values
+    lows = df['Low'].values
+    swing_highs, swing_lows = [], []
+    for i in range(lookback, len(df) - lookback):
+        if highs[i] == max(highs[i-lookback:i+lookback+1]):
+            swing_highs.append((i, highs[i]))
+        if lows[i] == min(lows[i-lookback:i+lookback+1]):
+            swing_lows.append((i, lows[i]))
+    return swing_highs, swing_lows
+
+
+def _detect_structure(df, atr):
+    """تشخیص BOS/CHoCH واقعی بر اساس swing points"""
+    swing_highs, swing_lows = _find_swings(df, lookback=5)
+    if len(swing_highs) < 2 or len(swing_lows) < 2:
+        return "RANGING", None, None, None
+
+    last_close = df['Close'].iloc[-1]
+    # دو swing آخر به عنوان مرجع
+    last_sh_idx, last_sh = swing_highs[-1]
+    prev_sh_idx, prev_sh = swing_highs[-2]
+    last_sl_idx, last_sl = swing_lows[-1]
+    prev_sl_idx, prev_sl = swing_lows[-2]
+
+    # BOS Bullish: close بالای swing high اخیر
+    if last_close > last_sh:
+        return "BOS BULLISH", {"type": "BOS", "level": last_sh, "color": "#00E676"}, last_sh, None
+    # BOS Bearish: close زیر swing low اخیر
+    if last_close < last_sl:
+        return "BOS BEARISH", {"type": "BOS", "level": last_sl, "color": "#FF5252"}, None, last_sl
+    # CHoCH Bullish: قیمت از swing low شکست و برگشت بالای swing high قبلی
+    if last_close > prev_sh and last_sl < prev_sl:
+        return "CHOCH BULLISH", {"type": "CHoCH", "level": prev_sh, "color": "#00B0FF"}, prev_sh, None
+    # CHoCH Bearish
+    if last_close < prev_sl and last_sh > prev_sh:
+        return "CHOCH BEARISH", {"type": "CHoCH", "level": prev_sl, "color": "#FF6D00"}, None, prev_sl
+
+    return "RANGING", None, last_sh, last_sl
+
+
+def _detect_obs(df, atr):
+    """OB معتبر: آخرین کندل مخالف قبل از حرکت impulse"""
+    obs = []
+    # پیدا کردن impulse candles
+    for i in range(len(df) - 2, max(len(df) - 200, 20), -1):
+        if len(obs) >= 5:
+            break
+        body = abs(df['Close'].iloc[i] - df['Open'].iloc[i])
+        # Bullish impulse (کندل صعودی بزرگ)
+        if df['Close'].iloc[i] > df['Open'].iloc[i] and body > df['ATR'].iloc[i] * 1.2:
+            # آخرین کندل نزولی قبل از این impulse
+            for j in range(i - 1, max(i - 4, 0), -1):
+                if df['Close'].iloc[j] < df['Open'].iloc[j]:
+                    zone = (df['Low'].iloc[j], df['High'].iloc[j])
+                    # بررسی invalidation: آیا close بعدی زیر zone رفته؟
+                    future_closes = df['Close'].iloc[j+1:]
+                    if (future_closes < zone[0]).any():
+                        break
+                    # Tested: آیا قیمت به داخل zone نفوذ کرده؟
+                    future_lows = df['Low'].iloc[j+1:]
+                    future_highs = df['High'].iloc[j+1:]
+                    penetrated = ((future_lows <= zone[1]) & (future_highs >= zone[0])).any()
+                    status = "Tested" if penetrated else "Fresh"
+                    obs.append({"zone": zone, "idx": j, "type": "Bullish", "status": status})
+                    break
+        # Bearish impulse (کندل نزولی بزرگ)
+        elif df['Close'].iloc[i] < df['Open'].iloc[i] and body > df['ATR'].iloc[i] * 1.2:
+            for j in range(i - 1, max(i - 4, 0), -1):
+                if df['Close'].iloc[j] > df['Open'].iloc[j]:
+                    zone = (df['Low'].iloc[j], df['High'].iloc[j])
+                    future_closes = df['Close'].iloc[j+1:]
+                    if (future_closes > zone[1]).any():
+                        break
+                    future_lows = df['Low'].iloc[j+1:]
+                    future_highs = df['High'].iloc[j+1:]
+                    penetrated = ((future_lows <= zone[1]) & (future_highs >= zone[0])).any()
+                    status = "Tested" if penetrated else "Fresh"
+                    obs.append({"zone": zone, "idx": j, "type": "Bearish", "status": status})
+                    break
+
+    obs = sorted(obs, key=lambda x: x['status'] != "Fresh")[:3]
+    return obs
+
+
+def _detect_fvgs(df, atr, min_size_ratio=0.3):
+    """FVG با فیلتر اندازه (نسبت به ATR)"""
+    fvgs = []
+    for i in range(len(df) - 2, max(len(df) - 200, 2), -1):
+        if len(fvgs) >= 5:
+            break
+        # Bullish FVG
+        if df['Low'].iloc[i] > df['High'].iloc[i-2]:
+            gap = df['Low'].iloc[i] - df['High'].iloc[i-2]
+            if gap < atr * min_size_ratio:
+                continue
+            zone = (df['High'].iloc[i-2], df['Low'].iloc[i])
+            future_closes = df['Close'].iloc[i+1:]
+            if (future_closes < zone[0]).any():
+                continue
+            future_lows = df['Low'].iloc[i+1:]
+            future_highs = df['High'].iloc[i+1:]
+            penetrated = ((future_lows <= zone[1]) & (future_highs >= zone[0])).any()
+            status = "Tested" if penetrated else "Fresh"
+            fvgs.append({"zone": zone, "idx": i, "type": "Bullish", "status": status})
+        # Bearish FVG
+        elif df['High'].iloc[i] < df['Low'].iloc[i-2]:
+            gap = df['Low'].iloc[i-2] - df['High'].iloc[i]
+            if gap < atr * min_size_ratio:
+                continue
+            zone = (df['High'].iloc[i], df['Low'].iloc[i-2])
+            future_closes = df['Close'].iloc[i+1:]
+            if (future_closes > zone[1]).any():
+                continue
+            future_lows = df['Low'].iloc[i+1:]
+            future_highs = df['High'].iloc[i+1:]
+            penetrated = ((future_lows <= zone[1]) & (future_highs >= zone[0])).any()
+            status = "Tested" if penetrated else "Fresh"
+            fvgs.append({"zone": zone, "idx": i, "type": "Bearish", "status": status})
+
+    fvgs = sorted(fvgs, key=lambda x: x['status'] != "Fresh")[:3]
+    return fvgs
+
+
+def _detect_eq_levels(df, atr, lookback=80, tolerance_ratio=0.2):
+    """EQH/EQL: جستجوی جفت swing نزدیک به هم"""
+    eq_levels = []
+    tol = atr * tolerance_ratio
+    recent = df.tail(lookback)
+    swing_highs, swing_lows = _find_swings(recent, lookback=3)
+
+    # EQH
+    for a in range(len(swing_highs)):
+        for b in range(a + 1, len(swing_highs)):
+            if abs(swing_highs[a][1] - swing_highs[b][1]) < tol:
+                eq_levels.append({
+                    "type": "EQH",
+                    "level": (swing_highs[a][1] + swing_highs[b][1]) / 2,
+                    "start_idx": swing_highs[a][0] + (len(df) - lookback),
+                    "end_idx": len(df) - 1
+                })
+                break
+        if len(eq_levels) >= 2:
+            break
+
+    # EQL
+    for a in range(len(swing_lows)):
+        for b in range(a + 1, len(swing_lows)):
+            if abs(swing_lows[a][1] - swing_lows[b][1]) < tol:
+                eq_levels.append({
+                    "type": "EQL",
+                    "level": (swing_lows[a][1] + swing_lows[b][1]) / 2,
+                    "start_idx": swing_lows[a][0] + (len(df) - lookback),
+                    "end_idx": len(df) - 1
+                })
+                break
+        if len(eq_levels) >= 4:
+            break
+
+    return eq_levels[:4]
+
+
 def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=0):
     try:
         settings = get_user_settings(user_id)
         atr_mult = settings['atr_mult']
         dxy_filter = settings['dxy_filter']
+        rr_ratio = settings.get('rr_ratio', 3.0)
 
-        limit_map = {"1m": 500, "5m": 500, "15m": 500, "30m": 500, "1h": 500, "4h": 500, "1d": 500}
+        limit_map = {"1m": 500, "5m": 500, "15m": 500, "30m": 500,
+                     "1h": 500, "4h": 500, "1d": 500}
         raw = bq.ohlc(symbol, interval=interval, limit=limit_map.get(interval, 500))
-        if not raw or len(raw) < 100: return None, None, "⚠️ داده کافی نیست."
+        if not raw or len(raw) < 100:
+            return None, None, "⚠️ داده کافی نیست."
 
         df = pd.DataFrame(raw)
         df.columns = [c.lower() for c in df.columns]
@@ -96,21 +262,32 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
             df = df.sort_values(by='opentime').reset_index(drop=True)
             df['opentime'] = pd.to_datetime(df['opentime'])
             df.set_index('opentime', inplace=True)
+        else:
+            return None, None, "⚠️ ستون زمان در داده نیست."
 
-        df.rename(columns={'open': 'Open', 'high': 'High', 'low': 'Low', 'close': 'Close'}, inplace=True)
-        df['Volume'] = df.get('Volume', 0) 
-        current_close = df['Close'].iloc[-1]
+        df.rename(columns={'open': 'Open', 'high': 'High',
+                           'low': 'Low', 'close': 'Close'}, inplace=True)
+
+        # ✅ اصلاح: entry از کندل بسته‌شده آخری (نه کندل جاری)
+        current_close = df['Close'].iloc[-1]      # برای نمایش قیمت
+        last_closed = df['Close'].iloc[-2]        # برای entry
         digits = 2 if "XAU" in symbol else 5
 
+        # اندیکاتورها
         df['ema50'] = df['Close'].ewm(span=50, adjust=False).mean()
         df['ema200'] = df['Close'].ewm(span=200, adjust=False).mean()
         macro_trend = "BULLISH" if df['ema50'].iloc[-1] > df['ema200'].iloc[-1] else "BEARISH"
-        
-        df['TR'] = np.maximum(df['High'] - df['Low'], np.maximum(abs(df['High'] - df['Close'].shift()), abs(df['Low'] - df['Close'].shift())))
+
+        df['TR'] = np.maximum(df['High'] - df['Low'],
+                              np.maximum(abs(df['High'] - df['Close'].shift()),
+                                         abs(df['Low'] - df['Close'].shift())))
         df['ATR'] = df['TR'].rolling(window=14).mean()
         atr = df['ATR'].iloc[-1]
+        if pd.isna(atr):
+            return None, None, "⚠️ ATR هنوز محاسبه نشده."
         min_dist = 5.0 if "XAU" in symbol else 0.0010
 
+        # فیلتر DXY
         dxy_warning = ""
         if dxy_filter:
             try:
@@ -118,159 +295,156 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
                 if raw_dxy:
                     df_dxy = pd.DataFrame(raw_dxy)
                     df_dxy.columns = [c.lower() for c in df_dxy.columns]
-                    dxy_trend = "UP" if df_dxy['close'].iloc[-1] > df_dxy['close'].iloc[-5] else "DOWN"
-                    if symbol in ["EURUSD", "GBPUSD", "XAUUSD"]:
-                        if dxy_trend == "UP" and macro_trend == "BULLISH": dxy_warning = "⚠️ هشدار DXY: دلار صعودی است، خرید ریسک دارد!"
-                        elif dxy_trend == "DOWN" and macro_trend == "BEARISH": dxy_warning = "⚠️ هشدار DXY: دلار نزولی است، فروش ریسک دارد!"
-            except: pass
+                    if 'close' in df_dxy.columns and len(df_dxy) >= 5:
+                        dxy_trend = "UP" if df_dxy['close'].iloc[-1] > df_dxy['close'].iloc[-5] else "DOWN"
+                        if symbol in ["EURUSD", "GBPUSD", "XAUUSD"]:
+                            if dxy_trend == "UP" and macro_trend == "BULLISH":
+                                dxy_warning = "⚠️ هشدار DXY: دلار صعودی است، خرید ریسک دارد!"
+                            elif dxy_trend == "DOWN" and macro_trend == "BEARISH":
+                                dxy_warning = "⚠️ هشدار DXY: دلار نزولی است، فروش ریسک دارد!"
+            except Exception:
+                pass
 
-        recent_high = df['High'].iloc[:-1].tail(30).max()
-        recent_low = df['Low'].iloc[:-1].tail(30).min()
-        structure = "RANGING"
-        bos_choch = None
-        last_candle = df.iloc[-1]
+        # ✅ ساختار
+        structure, bos_choch, swing_high, swing_low = _detect_structure(df, atr)
 
-        if last_candle['Close'] > recent_high:
-            structure = "BOS BULLISH"
-            bos_choch = {"type": "BOS", "level": recent_high, "color": "#00E676"}
-        elif last_candle['Close'] < recent_low:
-            structure = "BOS BEARISH"
-            bos_choch = {"type": "CHoCH", "level": recent_low, "color": "#FF5252"}
+        # ✅ سطوح EQH/EQL
+        eq_levels = _detect_eq_levels(df, atr)
 
-        eq_levels = []
-        highs = df['High'].tail(60).values
-        lows = df['Low'].tail(60).values
-        for i in range(10, len(highs)-10):
-            if abs(highs[i] - highs[-1]) < (atr * 0.15) and highs[i] > highs[i-5] and highs[i] > highs[i+5]:
-                eq_levels.append({"type": "EQH", "level": highs[i], "start_idx": i, "end_idx": len(highs)-1})
-                break
-        for i in range(10, len(lows)-10):
-            if abs(lows[i] - lows[-1]) < (atr * 0.15) and lows[i] < lows[i-5] and lows[i] < lows[i+5]:
-                eq_levels.append({"type": "EQL", "level": lows[i], "start_idx": i, "end_idx": len(lows)-1})
-                break
+        # ✅ OB و FVG
+        obs = _detect_obs(df, atr)
+        fvgs = _detect_fvgs(df, atr)
 
-        obs, fvgs = [], []
-        for i in range(len(df)-2, len(df)-200, -1):
-            if len(obs) >= 5: break
-            if df['Close'].iloc[i] < df['Open'].iloc[i] and (df['Open'].iloc[i] - df['Close'].iloc[i]) > (df['ATR'].iloc[i] * 1.2):
-                for j in range(i-1, i-4, -1):
-                    if df['Close'].iloc[j] > df['Open'].iloc[j]:
-                        zone = (df['Low'].iloc[j], df['High'].iloc[j])
-                        invalidated = any(df['Close'].iloc[k] > zone[1] for k in range(j+1, len(df)))
-                        if not invalidated:
-                            tested = any(df['High'].iloc[k] >= zone[0] for k in range(j+1, len(df)))
-                            obs.append({"zone": zone, "idx": j, "type": "Bearish", "status": "Tested" if tested else "Fresh"})
-                        break
-            if df['Close'].iloc[i] > df['Open'].iloc[i] and (df['Close'].iloc[i] - df['Open'].iloc[i]) > (df['ATR'].iloc[i] * 1.2):
-                for j in range(i-1, i-4, -1):
-                    if df['Close'].iloc[j] < df['Open'].iloc[j]:
-                        zone = (df['Low'].iloc[j], df['High'].iloc[j])
-                        invalidated = any(df['Close'].iloc[k] < zone[0] for k in range(j+1, len(df)))
-                        if not invalidated:
-                            tested = any(df['Low'].iloc[k] <= zone[1] for k in range(j+1, len(df)))
-                            obs.append({"zone": zone, "idx": j, "type": "Bullish", "status": "Tested" if tested else "Fresh"})
-                        break
-                        
-        for i in range(len(df)-2, len(df)-200, -1):
-            if len(fvgs) >= 5: break
-            if df['Low'].iloc[i] > df['High'].iloc[i-2]:
-                zone = (df['High'].iloc[i-2], df['Low'].iloc[i])
-                invalidated = any(df['Close'].iloc[k] < zone[0] for k in range(i+1, len(df)))
-                if not invalidated:
-                    tested = any(df['Low'].iloc[k] <= zone[1] for k in range(i+1, len(df)))
-                    fvgs.append({"zone": zone, "idx": i, "type": "Bullish", "status": "Tested" if tested else "Fresh"})
-            elif df['High'].iloc[i] < df['Low'].iloc[i-2]:
-                zone = (df['High'].iloc[i], df['Low'].iloc[i-2])
-                invalidated = any(df['Close'].iloc[k] > zone[1] for k in range(i+1, len(df)))
-                if not invalidated:
-                    tested = any(df['High'].iloc[k] >= zone[0] for k in range(i+1, len(df)))
-                    fvgs.append({"zone": zone, "idx": i, "type": "Bearish", "status": "Tested" if tested else "Fresh"})
-
-        obs = sorted(obs, key=lambda x: x['status'] != "Fresh")[:3]
-        fvgs = sorted(fvgs, key=lambda x: x['status'] != "Fresh")[:3]
-
+        # ---- امتیازدهی ----
         score = 0
         reasons = []
-        
+
         if strategy in ["SMC", "COMBINED"]:
-            if "BOS" in structure: score += 3; reasons.append("[SMC] BOS تایید شد")
-            if any(o['status']=="Fresh" for o in obs): score += 3; reasons.append("[SMC] OB دست‌نخورده")
-            elif any(o['status']=="Tested" for o in obs): score += 1; reasons.append("[SMC] OB تست‌شده یافت شد")
-            else: reasons.append("[SMC] OB معتبری یافت نشد")
-            
-            if (macro_trend == "BULLISH" and current_close < (recent_high+recent_low)/2) or (macro_trend == "BEARISH" and current_close > (recent_high+recent_low)/2): 
-                score += 2; reasons.append("[SMC] هم‌سویی با ناحیه قیمتی")
-        
+            if "BOS" in structure:
+                score += 3
+                reasons.append("[SMC] BOS تایید شد")
+            elif "CHOCH" in structure:
+                score += 2
+                reasons.append("[SMC] CHoCH تایید شد")
+
+            fresh_obs = [o for o in obs if o['status'] == "Fresh"]
+            tested_obs = [o for o in obs if o['status'] == "Tested"]
+            if fresh_obs:
+                score += 3
+                reasons.append("[SMC] OB دست‌نخورده")
+            elif tested_obs:
+                score += 1
+                reasons.append("[SMC] OB تست‌شده یافت شد")
+            else:
+                reasons.append("[SMC] OB معتبری یافت نشد")
+
+            if swing_high and swing_low:
+                mid = (swing_high + swing_low) / 2
+                if (macro_trend == "BULLISH" and current_close < mid) or \
+                   (macro_trend == "BEARISH" and current_close > mid):
+                    score += 2
+                    reasons.append("[SMC] هم‌سویی با ناحیه قیمتی")
+
         if strategy in ["ICT", "COMBINED"]:
-            if any(f['status']=="Fresh" for f in fvgs): score += 2; reasons.append("[ICT] FVG دست‌نخورده")
-            if eq_levels: score += 1; reasons.append(f"[ICT] نقدینگی {eq_levels[0]['type']}")
-            if (time(7, 0) <= datetime.utcnow().time() <= time(10, 0)): score += 1; reasons.append("[ICT] London Killzone")
+            fresh_fvgs = [f for f in fvgs if f['status'] == "Fresh"]
+            if fresh_fvgs:
+                score += 2
+                reasons.append("[ICT] FVG دست‌نخورده")
+            if eq_levels:
+                score += 1
+                reasons.append(f"[ICT] نقدینگی {eq_levels[0]['type']}")
+            if time(7, 0) <= datetime.utcnow().time() <= time(10, 0):
+                score += 1
+                reasons.append("[ICT] London Killzone")
 
         if strategy == "PROP":
-            if "BULLISH" in macro_trend: reasons.append("[PROP] هم‌سویی با روند 4H (صعودی)")
-            else: reasons.append("[PROP] هم‌سویی با روند 4H (نزولی)")
+            reasons.append(f"[PROP] هم‌سویی با روند 4H ({'صعودی' if macro_trend == 'BULLISH' else 'نزولی'})")
             score += 2
-            
-            prop_setup = False
-            today = df.index[-1].date()
-            asian_data = df[(df.index.date == today) & (df.index.hour < 7)]
-            if len(asian_data) > 0:
-                asian_high = asian_data['High'].max()
-                asian_low = asian_data['Low'].min()
-                if current_close > asian_high and macro_trend == "BULLISH": prop_setup = True; reasons.append("[PROP] Sweep بالای رنج آسیا")
-                elif current_close < asian_low and macro_trend == "BEARISH": prop_setup = True; reasons.append("[PROP] Sweep زیر رنج آسیا")
-            
-            if prop_setup: score += 3
-            
-            if any(o['status']=="Fresh" for o in obs): score += 2; reasons.append("[PROP] ورود از OB")
-            if (time(7, 0) <= datetime.utcnow().time() <= time(16, 0)): score += 1; reasons.append("[PROP] در سشن معتبر")
-            
-            if not reasons: reasons.append("شرایط پراپ فراهم نیست")
 
-        signal, entry, sl, tp1, tp2, tp3, tp4, tp5, tp6, tp7 = "WAIT (منتظر بمانید)", None, None, None, None, None, None, None, None, None
-        
-        if score >= 6 or (strategy == "PROP" and score >= 6):
+            prop_setup = False
+            # ✅ فقط اگر Asian کامل شده باشه (ساعت UTC >= 7)
+            if datetime.utcnow().hour >= 7:
+                today = df.index[-1].date()
+                asian_data = df[(df.index.date == today) & (df.index.hour < 7)]
+                if len(asian_data) > 0:
+                    asian_high = asian_data['High'].max()
+                    asian_low = asian_data['Low'].min()
+                    if current_close > asian_high and macro_trend == "BULLISH":
+                        prop_setup = True
+                        reasons.append("[PROP] Sweep بالای رنج آسیا")
+                    elif current_close < asian_low and macro_trend == "BEARISH":
+                        prop_setup = True
+                        reasons.append("[PROP] Sweep زیر رنج آسیا")
+
+            if prop_setup:
+                score += 3
+            if any(o['status'] == "Fresh" for o in obs):
+                score += 2
+                reasons.append("[PROP] ورود از OB")
+            if time(7, 0) <= datetime.utcnow().time() <= time(16, 0):
+                score += 1
+                reasons.append("[PROP] در سشن معتبر")
+            if not reasons:
+                reasons.append("شرایط پراپ فراهم نیست")
+
+        # ---- سیگنال ----
+        signal = "WAIT (منتظر بمانید)"
+        entry = sl = tp1 = tp2 = tp3 = tp4 = tp5 = tp6 = tp7 = None
+
+        # ✅ شرط ورود یکسان
+        min_score = 6
+        if score >= min_score:
+            direction = None
             if "BULLISH" in structure and macro_trend == "BULLISH":
-                signal = "BUY (خرید)"
-                entry = current_close
-                sl_dist = max(atr * atr_mult, min_dist)
-                sl = entry - sl_dist
+                direction = "BUY"
             elif "BEARISH" in structure and macro_trend == "BEARISH":
-                signal = "SELL (فروش)"
-                entry = current_close
+                direction = "SELL"
+            elif strategy == "PROP" and macro_trend == "BULLISH" and \
+                 any(o['type'] == "Bullish" and o['status'] == "Fresh" for o in obs):
+                direction = "BUY"
+            elif strategy == "PROP" and macro_trend == "BEARISH" and \
+                 any(o['type'] == "Bearish" and o['status'] == "Fresh" for o in obs):
+                direction = "SELL"
+
+            if direction:
+                entry = last_closed
                 sl_dist = max(atr * atr_mult, min_dist)
-                sl = entry + sl_dist
-            
-            if entry:
-                risk = abs(entry - sl)
-                if "BUY" in signal:
-                    tp1 = entry + (risk * 2)
-                    tp2 = entry + (risk * 3)
-                    tp3 = entry + (risk * 4)
-                    tp4 = entry + (risk * 5)
-                    tp5 = entry + (risk * 6)
-                    tp6 = entry + (risk * 7)
-                    tp7 = entry + (risk * 8)
+                if direction == "BUY":
+                    signal = "BUY (خرید)"
+                    sl = entry - sl_dist
+                    risk = entry - sl
+                    tp1 = entry + risk * 2
+                    tp2 = entry + risk * rr_ratio
+                    tp3 = entry + risk * (rr_ratio + 1)
+                    tp4 = entry + risk * (rr_ratio + 2)
+                    tp5 = entry + risk * (rr_ratio + 3)
+                    tp6 = entry + risk * (rr_ratio + 4)
+                    tp7 = entry + risk * (rr_ratio + 5)
                 else:
-                    tp1 = entry - (risk * 2)
-                    tp2 = entry - (risk * 3)
-                    tp3 = entry - (risk * 4)
-                    tp4 = entry - (risk * 5)
-                    tp5 = entry - (risk * 6)
-                    tp6 = entry - (risk * 7)
-                    tp7 = entry - (risk * 8)
+                    signal = "SELL (فروش)"
+                    sl = entry + sl_dist
+                    risk = sl - entry
+                    tp1 = entry - risk * 2
+                    tp2 = entry - risk * rr_ratio
+                    tp3 = entry - risk * (rr_ratio + 1)
+                    tp4 = entry - risk * (rr_ratio + 2)
+                    tp5 = entry - risk * (rr_ratio + 3)
+                    tp6 = entry - risk * (rr_ratio + 4)
+                    tp7 = entry - risk * (rr_ratio + 5)
 
         return df, {
-            "signal": signal, "entry": entry, "sl": sl, 
-            "tp1": tp1, "tp2": tp2, "tp3": tp3, "tp4": tp4, "tp5": tp5, "tp6": tp6, "tp7": tp7, 
+            "signal": signal, "entry": entry, "sl": sl,
+            "tp1": tp1, "tp2": tp2, "tp3": tp3, "tp4": tp4,
+            "tp5": tp5, "tp6": tp6, "tp7": tp7,
             "current_price": current_close,
-            "obs": obs, "fvgs": fvgs, "bos": bos_choch, "trend": macro_trend, "eq_levels": eq_levels,
-            "score": score, "reasons": reasons, "digits": digits, "dxy_warning": dxy_warning,
+            "obs": obs, "fvgs": fvgs, "bos": bos_choch,
+            "trend": macro_trend, "eq_levels": eq_levels,
+            "score": score, "reasons": reasons, "digits": digits,
+            "dxy_warning": dxy_warning,
             "strategy": strategy, "symbol": symbol, "tf": interval
         }, None
     except Exception as e:
         return None, None, str(e)
-
 # ==========================================
 # بخش ۴: رسم چارت
 # ==========================================
@@ -300,7 +474,7 @@ def generate_chart(df, sd):
                 ax.text(start_x + 1, (y_top+y_bot)/2, f"FVG ({fvg['status']})", fontsize=8, color='black', ha='left', va='center', zorder=3)
 
         for eq in sd['eq_levels']:
-            s_x = eq['start_idx'] - offset
+            s_x = eq['strt_idx'] - offset
             e_x = eq['end_idx'] - offset
             if s_x >= 0:
                 ax.plot([s_x, e_x], [eq['level'], eq['level']], color='#9C27B0', linewidth=1.5, zorder=2)
