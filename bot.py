@@ -34,7 +34,10 @@ PROP_MAX_DRAWDOWN_PCT = 6.0
 HISTORICAL_CACHE_DIR = os.environ.get("HISTORICAL_CACHE_DIR", "historical_cache")
 HISTORICAL_CACHE_TTL = 300
 SYMBOLS = ["EURUSD", "GBPUSD", "AUDUSD", "XAUUSD"]
-TIMEFRAMES = ["15m", "1h", "4h"]
+ANALYSIS_TIMEFRAMES = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"]
+BACKTEST_TIMEFRAMES = ["15m", "1h", "4h"]
+# سازگاری با بخش‌های قدیمی‌تر کد؛ این فهرست مخصوص تحلیل بازار است.
+TIMEFRAMES = ANALYSIS_TIMEFRAMES
 DUKASCOPY_FEED_VERSION = int(os.environ.get("DUKASCOPY_FEED_VERSION", "2"))
 STRATEGIES = ["ICT", "SMC", "COMBINED", "PROP"]
 
@@ -77,7 +80,7 @@ def init_db():
             user_id INTEGER NOT NULL, symbol TEXT NOT NULL, tf TEXT NOT NULL,
             signal_key TEXT NOT NULL, created_at TEXT NOT NULL,
             PRIMARY KEY(user_id, symbol, tf))""")
-        conn.execute("UPDATE users SET scan_tf='15m' WHERE scan_tf NOT IN ('15m','1h','4h')")
+        conn.execute("UPDATE users SET scan_tf='15m' WHERE scan_tf NOT IN ('1m','5m','15m','30m','1h','4h','1d')")
 
 
 def get_user_settings(user_id):
@@ -212,9 +215,13 @@ def fetch_historical_ohlc(symbol, interval, limit=HISTORY_CANDLES, force_refresh
     if symbol not in SYMBOLS:
         raise ValueError(f"نماد {symbol} در فهرست مجاز نیست")
     tf_map = {
+        "1m": (1, "MINUTE", 1),
+        "5m": (5, "MINUTE", 5),
         "15m": (15, "MINUTE", 15),
+        "30m": (30, "MINUTE", 30),
         "1h": (1, "HOUR", 60),
         "4h": (4, "HOUR", 240),
+        "1d": (1, "DAY", 1440),
     }
     if interval not in tf_map:
         raise ValueError(f"تایم‌فریم تاریخی نامعتبر است: {interval}")
@@ -247,12 +254,39 @@ def fetch_historical_ohlc(symbol, interval, limit=HISTORY_CANDLES, force_refresh
 
         interval_value, unit_name, minutes = tf_map[interval]
         unit = getattr(duka.TimeUnit, unit_name)
-        instrument = f"{symbol[:3]}/{symbol[3:]}"
+
+        # از شناسه رسمی ابزارها استفاده می‌کنیم؛ مخصوصاً XAUUSD که باید به‌عنوان فلز شناخته شود.
+        try:
+            from dukascopy_python import instruments as duka_instruments
+            instrument_const = f"I_{symbol[:3]}_{symbol[3:]}"
+            instrument = getattr(duka_instruments, instrument_const)
+        except (ImportError, AttributeError):
+            # فرمت استاندارد Dukascopy در API جدید، مانند EUR-USD و XAU-USD است.
+            instrument = f"{symbol[:3]}-{symbol[3:]}"
+
+        # Dukascopy در نوامبر/دسامبر 2026 درخواست‌های Feed V2 را بدون
+        # Origin/Referer نمودار زنده با HTTP 403 مسدود کرده است.
+        # این هدرها باید روی هر Request اعمال شوند، نه فقط روی Session.
+        def patched_dukascopy_session():
+            session = duka.create_session(retries=7)
+            original_send = session.send
+
+            def send_with_chart_headers(request, *args, **kwargs):
+                request.headers.update({
+                    "Origin": "https://chart.dukascopy.com",
+                    "Referer": "https://chart.dukascopy.com",
+                })
+                return original_send(request, *args, **kwargs)
+
+            session.send = send_with_chart_headers
+            return session
+
         # بازار FX در آخر هفته تعطیل است؛ بازه تقویمی را برای پوشش تعداد کندل درخواستی بزرگ‌تر می‌گیریم.
         calendar_days = int(np.ceil((limit * minutes / 1440.0) * (7.0 / 5.0) * 1.15)) + 7
         end = now.replace(second=0, microsecond=0)
         start = end - timedelta(days=calendar_days)
-        try:
+
+        def download_with_feed(feed_version):
             candles = duka.fetch_candles(
                 instrument=instrument,
                 interval=interval_value,
@@ -260,12 +294,26 @@ def fetch_historical_ohlc(symbol, interval, limit=HISTORY_CANDLES, force_refresh
                 offer_side=duka.OfferSide.BID,
                 start=start,
                 end=end,
-                version=DUKASCOPY_FEED_VERSION,
-                validate_instrument_name=False,
+                version=feed_version,
+                create_session=patched_dukascopy_session,
             )
-            rows = list(candles)
+            return list(candles)
+
+        try:
+            rows = download_with_feed(DUKASCOPY_FEED_VERSION)
         except Exception as exc:
-            raise RuntimeError(f"دریافت تاریخچه Dukascopy برای {symbol} ({interval}) ناموفق بود: {exc}") from exc
+            # اگر Feed V2 همچنان از سمت CloudFront رد شد، یک بار Feed V1 را امتحان می‌کنیم.
+            # خطاهای دیگر را پنهان نمی‌کنیم تا داده ناقص/نامعتبر وارد تحلیل نشود.
+            if DUKASCOPY_FEED_VERSION == 2 and ("403" in str(exc) or "Request blocked" in str(exc)):
+                log.warning("Dukascopy V2 returned HTTP 403 for %s %s; retrying with V1", symbol, interval)
+                try:
+                    rows = download_with_feed(1)
+                except Exception as fallback_exc:
+                    raise RuntimeError(
+                        f"دریافت تاریخچه Dukascopy برای {symbol} ({interval}) با Feed V2 و V1 ناموفق بود: {fallback_exc}"
+                    ) from fallback_exc
+            else:
+                raise RuntimeError(f"دریافت تاریخچه Dukascopy برای {symbol} ({interval}) ناموفق بود: {exc}") from exc
         if not rows:
             raise ValueError(f"Dukascopy برای {symbol} ({interval}) کندلی برنگرداند")
         frame = _normalize_historical_frame(rows, symbol, interval).tail(limit)
@@ -679,7 +727,7 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
 def analyze_market(symbol="AUDUSD", interval="15m", strategy="COMBINED", user_id=0):
     try:
         if interval not in TIMEFRAMES:
-            raise ValueError("تایم‌فریم تحلیل باید 15m، 1h یا 4h باشد")
+            raise ValueError("تایم‌فریم تحلیل باید یکی از 1m، 5m، 15m، 30m، 1h، 4h یا 1d باشد")
         settings = get_user_settings(user_id) if user_id else {"atr_mult": 1.5, "rr_ratio": 2.0, "dxy_filter": 0}
         # ساختار و زون‌ها از آرشیو Dukascopy؛ قیمت تازه از Biquote.
         df = fetch_historical_ohlc(symbol, interval, HISTORY_CANDLES)
@@ -766,8 +814,12 @@ def generate_chart(df, sd):
 # Backtest using the same closed-candle signal engine
 # ============================================================
 def timeframe_delta(tf):
-    return {"1m": timedelta(minutes=1), "15m": timedelta(minutes=15),
-            "1h": timedelta(hours=1), "4h": timedelta(hours=4)}[tf]
+    return {
+        "1m": timedelta(minutes=1), "5m": timedelta(minutes=5),
+        "15m": timedelta(minutes=15), "30m": timedelta(minutes=30),
+        "1h": timedelta(hours=1), "4h": timedelta(hours=4),
+        "1d": timedelta(days=1),
+    }[tf]
 
 
 def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0, risk_pct=1.0):
@@ -780,8 +832,8 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
             return "⚠️ ریسک هر معامله باید بیشتر از صفر و حداکثر ۵ درصد باشد."
         if int(months) not in (1, 3):
             return "⚠️ فقط بازه‌های ۱ و ۳ ماه برای بک‌تست فعال هستند."
-        if tf not in TIMEFRAMES:
-            return "⚠️ تایم‌فریم بک‌تست باید 15m، 1h یا 4h باشد."
+        if tf not in BACKTEST_TIMEFRAMES:
+            return "⚠️ تایم‌فریم بک‌تست فقط می‌تواند 15m، 1h یا 4h باشد."
         # برای بازه 3ماهه M15، کندل‌های پیش‌نیاز EMA/ساختار نیز جداگانه لحاظ می‌شوند.
         minutes_per_bar = {"15m": 15, "1h": 60, "4h": 240}[tf]
         required_bars = int(np.ceil(months * 31 * 24 * 60 / minutes_per_bar)) + 300
@@ -1080,8 +1132,8 @@ async def show_strategy_menu(query, symbol, tf):
 
 async def show_backtest_timeframes(query, symbol):
     kb = []
-    for i in range(0, len(TIMEFRAMES), 3):
-        kb.append([InlineKeyboardButton(tf, callback_data=f"btm_{symbol}_{tf}") for tf in TIMEFRAMES[i:i+3]])
+    for i in range(0, len(BACKTEST_TIMEFRAMES), 3):
+        kb.append([InlineKeyboardButton(tf, callback_data=f"btm_{symbol}_{tf}") for tf in BACKTEST_TIMEFRAMES[i:i+3]])
     kb.append([InlineKeyboardButton("بازگشت", callback_data="menu_backtest")])
     await query.edit_message_text(f"تایم‌فریم بک‌تست {symbol}:", reply_markup=InlineKeyboardMarkup(kb))
 
