@@ -624,7 +624,6 @@ def calc_pips_signed(symbol, entry, exit_price, signal):
         return (exit_price - entry) * multiplier
     else:
         return (entry - exit_price) * multiplier
-
 def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
     try:
         days = 90 if months == 3 else 30
@@ -657,7 +656,6 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         df.rename(columns={'open': 'Open', 'high': 'High',
                            'low': 'Low', 'close': 'Close'}, inplace=True)
 
-        # ─── اندیکاتورها ───
         df['TR'] = np.maximum(df['High'] - df['Low'],
                               np.maximum(abs(df['High'] - df['Close'].shift()),
                                          abs(df['Low'] - df['Close'].shift())))
@@ -667,7 +665,6 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         df['Hour'] = df.index.hour
         df['Date'] = df.index.date
 
-        # ✅ Asian range فقط برای تایم‌فریم‌های زیر 4h معنی داره
         if tf in ['5m', '15m', '30m', '1h']:
             asian_ranges = df[df['Hour'] < 7].groupby('Date').agg({'High': 'max', 'Low': 'min'})
             df = df.join(asian_ranges, on='Date', rsuffix='_asian')
@@ -685,15 +682,16 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         peak_balance = init_balance
         max_dd = 0.0
 
-        # ✅ State machine
-        state = 0  # 0: Search Sweep, 1: Wait BOS, 2: Wait OB Retrace
+        state = 0
         sweep_dir = None
         ob_zone = None
         sweep_low_level = 0
         sweep_high_level = 0
 
-        # ✅ محدودیت زمانی معامله (حداکثر ۵۰ کندل باز بمونه)
         MAX_TRADE_DURATION = 50
+
+        debug = {"sweeps": 0, "bos": 0, "ob_found": 0, "ob_missed": 0,
+                 "entries": 0, "invalidated": 0, "no_retrace": 0}
 
         i = 50
         while i < len(df) - 5:
@@ -708,7 +706,6 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
 
             trend = "BULLISH" if ema50 > ema200 else "BEARISH"
 
-            # ═══════ STATE 0: شکار نقدینگی ═══════
             if state == 0:
                 recent_high = df['High'].iloc[max(0, i-30):i].max()
                 recent_low = df['Low'].iloc[max(0, i-30):i].min()
@@ -721,34 +718,38 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                             state = 1
                             sweep_dir = "BULLISH"
                             sweep_low_level = df['Low'].iloc[i]
+                            debug["sweeps"] += 1
                     elif trend == "BEARISH" and not pd.isna(a_high):
                         if df['High'].iloc[i] > a_high and close < a_high:
                             state = 1
                             sweep_dir = "BEARISH"
                             sweep_high_level = df['High'].iloc[i]
+                            debug["sweeps"] += 1
                 else:
                     if trend == "BULLISH":
                         if df['Low'].iloc[i] < recent_low and close > recent_low:
                             state = 1
                             sweep_dir = "BULLISH"
                             sweep_low_level = df['Low'].iloc[i]
+                            debug["sweeps"] += 1
                     elif trend == "BEARISH":
                         if df['High'].iloc[i] > recent_high and close < recent_high:
                             state = 1
                             sweep_dir = "BEARISH"
                             sweep_high_level = df['High'].iloc[i]
+                            debug["sweeps"] += 1
 
-            # ═══════ STATE 1: انتظار BOS ═══════
             elif state == 1:
                 if sweep_dir == "BULLISH":
                     if close < sweep_low_level:
-                        # ستاپ باطل
                         state = 0
                         sweep_dir = None
+                        debug["invalidated"] += 1
                     else:
                         recent_high = df['High'].iloc[max(0, i-30):i].max()
                         if close > recent_high:
                             state = 2
+                            debug["bos"] += 1
                             ob_zone = None
                             for k in range(i-1, max(i-15, 0), -1):
                                 if df['Close'].iloc[k] < df['Open'].iloc[k]:
@@ -757,14 +758,19 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                             if ob_zone is None:
                                 state = 0
                                 sweep_dir = None
+                                debug["ob_missed"] += 1
+                            else:
+                                debug["ob_found"] += 1
                 elif sweep_dir == "BEARISH":
                     if close > sweep_high_level:
                         state = 0
                         sweep_dir = None
+                        debug["invalidated"] += 1
                     else:
                         recent_low = df['Low'].iloc[max(0, i-30):i].min()
                         if close < recent_low:
                             state = 2
+                            debug["bos"] += 1
                             ob_zone = None
                             for k in range(i-1, max(i-15, 0), -1):
                                 if df['Close'].iloc[k] > df['Open'].iloc[k]:
@@ -773,8 +779,10 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                             if ob_zone is None:
                                 state = 0
                                 sweep_dir = None
+                                debug["ob_missed"] += 1
+                            else:
+                                debug["ob_found"] += 1
 
-            # ═══════ STATE 2: انتظار برگشت به OB ═══════
             elif state == 2:
                 entry = None
                 sl = None
@@ -799,7 +807,6 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                         i += 1
                         continue
 
-                    # TPها
                     if direction == "BUY":
                         tp1, tp2, tp3, tp4, tp5, tp6, tp7 = [
                             entry + risk * x for x in [2, 3, 4, 5, 6, 7, 8]
@@ -809,7 +816,6 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                             entry - risk * x for x in [2, 3, 4, 5, 6, 7, 8]
                         ]
 
-                    # ✅ شبیه‌سازی با محدودیت زمانی
                     end_sim = min(i + MAX_TRADE_DURATION, len(df))
                     current_sl = sl
                     max_tp = 0
@@ -858,7 +864,6 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                             exit_price = df.iloc[end_sim - 1]['Close']
                             outcome = "Time Exit"
 
-                    # ✅ محاسبه pip و lot
                     pips = calc_pips_signed(symbol, entry, exit_price, direction)
                     sl_pips = abs(calc_pips_signed(symbol, entry, sl, direction))
                     if sl_pips == 0:
@@ -885,8 +890,8 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                         "pips": pips, "reason": "Sweep + BOS + OB",
                         "lot": lot, "profit_usd": profit_usd
                     })
+                    debug["entries"] += 1
 
-                    # ✅ پرش به بعد از معامله + reset کامل
                     i = i + exit_pos + 1
                     state = 0
                     sweep_dir = None
@@ -897,7 +902,6 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
 
             i += 1
 
-        # ─── آمار ───
         wins = sum(1 for t in trades if "TP" in t['outcome'])
         losses = sum(1 for t in trades if t['outcome'] == "SL")
         breakevens = sum(1 for t in trades if t['outcome'] == "Breakeven")
@@ -918,7 +922,12 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         summary += f"⚖️ سربه‌سر: {breakevens}\n"
         summary += f"⏱ خروج زمانی: {time_exits}\n"
         summary += f"📈 وین‌ریت: {win_rate:.1f}%\n"
-        summary += f"💰 مجموع پیپ: {total_pips:.1f}"
+        summary += f"💰 مجموع پیپ: {total_pips:.1f}\n"
+        summary += f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        summary += f"🔍 **دیباگ تشخیصی:**\n"
+        summary += f"Sweeps: {debug['sweeps']} | Invalidated: {debug['invalidated']}\n"
+        summary += f"BOS: {debug['bos']} | OB found: {debug['ob_found']} | OB missed: {debug['ob_missed']}\n"
+        summary += f"Entries: {debug['entries']}"
 
         return {
             "trades": trades,
@@ -929,7 +938,7 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         import traceback
         print("Backtest Err:", e)
         print(traceback.format_exc())
-        return {"error": str(e)}
+        return {"error": str(e)}      
         
 # ==========================================
 # بخش ۶: رابط کاربری
