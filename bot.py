@@ -5,6 +5,8 @@ import requests
 import numpy as np
 import pandas as pd
 import mplfinance as mpf
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 from datetime import datetime, time, timedelta
@@ -43,6 +45,9 @@ def get_user_settings(user_id):
     return {"auto_scan": row[0], "scan_interval": row[1], "scan_tf": row[2], "atr_mult": row[3], "rr_ratio": row[4], "dxy_filter": row[5]}
 
 def update_user_setting(user_id, setting, value):
+    ALLOWED = {'auto_scan', 'scan_interval', 'scan_tf', 'atr_mult', 'rr_ratio', 'dxy_filter'}
+    if setting not in ALLOWED:
+        return
     conn = sqlite3.connect('bot_data.db', timeout=10)
     c = conn.cursor()
     c.execute(f"UPDATE users SET {setting}=? WHERE user_id=?", (value, user_id))
@@ -77,7 +82,6 @@ def get_economic_calendar():
 # بخش ۳: موتور تحلیل (زنده) — نسخه اصلاح‌شده
 # ==========================================
 def _find_swings(df, lookback=5):
-    """پیدا کردن swing high/low واقعی (فراکتال)"""
     highs = df['High'].values
     lows = df['Low'].values
     swing_highs, swing_lows = [], []
@@ -90,28 +94,22 @@ def _find_swings(df, lookback=5):
 
 
 def _detect_structure(df, atr):
-    """تشخیص BOS/CHoCH واقعی بر اساس swing points"""
     swing_highs, swing_lows = _find_swings(df, lookback=5)
     if len(swing_highs) < 2 or len(swing_lows) < 2:
         return "RANGING", None, None, None
 
     last_close = df['Close'].iloc[-1]
-    # دو swing آخر به عنوان مرجع
     last_sh_idx, last_sh = swing_highs[-1]
     prev_sh_idx, prev_sh = swing_highs[-2]
     last_sl_idx, last_sl = swing_lows[-1]
     prev_sl_idx, prev_sl = swing_lows[-2]
 
-    # BOS Bullish: close بالای swing high اخیر
     if last_close > last_sh:
         return "BOS BULLISH", {"type": "BOS", "level": last_sh, "color": "#00E676"}, last_sh, None
-    # BOS Bearish: close زیر swing low اخیر
     if last_close < last_sl:
         return "BOS BEARISH", {"type": "BOS", "level": last_sl, "color": "#FF5252"}, None, last_sl
-    # CHoCH Bullish: قیمت از swing low شکست و برگشت بالای swing high قبلی
     if last_close > prev_sh and last_sl < prev_sl:
         return "CHOCH BULLISH", {"type": "CHoCH", "level": prev_sh, "color": "#00B0FF"}, prev_sh, None
-    # CHoCH Bearish
     if last_close < prev_sl and last_sh > prev_sh:
         return "CHOCH BEARISH", {"type": "CHoCH", "level": prev_sl, "color": "#FF6D00"}, None, prev_sl
 
@@ -119,31 +117,24 @@ def _detect_structure(df, atr):
 
 
 def _detect_obs(df, atr):
-    """OB معتبر: آخرین کندل مخالف قبل از حرکت impulse"""
     obs = []
-    # پیدا کردن impulse candles
     for i in range(len(df) - 2, max(len(df) - 200, 20), -1):
         if len(obs) >= 5:
             break
         body = abs(df['Close'].iloc[i] - df['Open'].iloc[i])
-        # Bullish impulse (کندل صعودی بزرگ)
         if df['Close'].iloc[i] > df['Open'].iloc[i] and body > df['ATR'].iloc[i] * 1.2:
-            # آخرین کندل نزولی قبل از این impulse
             for j in range(i - 1, max(i - 4, 0), -1):
                 if df['Close'].iloc[j] < df['Open'].iloc[j]:
                     zone = (df['Low'].iloc[j], df['High'].iloc[j])
-                    # بررسی invalidation: آیا close بعدی زیر zone رفته؟
                     future_closes = df['Close'].iloc[j+1:]
                     if (future_closes < zone[0]).any():
                         break
-                    # Tested: آیا قیمت به داخل zone نفوذ کرده؟
                     future_lows = df['Low'].iloc[j+1:]
                     future_highs = df['High'].iloc[j+1:]
                     penetrated = ((future_lows <= zone[1]) & (future_highs >= zone[0])).any()
                     status = "Tested" if penetrated else "Fresh"
                     obs.append({"zone": zone, "idx": j, "type": "Bullish", "status": status})
                     break
-        # Bearish impulse (کندل نزولی بزرگ)
         elif df['Close'].iloc[i] < df['Open'].iloc[i] and body > df['ATR'].iloc[i] * 1.2:
             for j in range(i - 1, max(i - 4, 0), -1):
                 if df['Close'].iloc[j] > df['Open'].iloc[j]:
@@ -163,12 +154,10 @@ def _detect_obs(df, atr):
 
 
 def _detect_fvgs(df, atr, min_size_ratio=0.3):
-    """FVG با فیلتر اندازه (نسبت به ATR)"""
     fvgs = []
     for i in range(len(df) - 2, max(len(df) - 200, 2), -1):
         if len(fvgs) >= 5:
             break
-        # Bullish FVG
         if df['Low'].iloc[i] > df['High'].iloc[i-2]:
             gap = df['Low'].iloc[i] - df['High'].iloc[i-2]
             if gap < atr * min_size_ratio:
@@ -182,7 +171,6 @@ def _detect_fvgs(df, atr, min_size_ratio=0.3):
             penetrated = ((future_lows <= zone[1]) & (future_highs >= zone[0])).any()
             status = "Tested" if penetrated else "Fresh"
             fvgs.append({"zone": zone, "idx": i, "type": "Bullish", "status": status})
-        # Bearish FVG
         elif df['High'].iloc[i] < df['Low'].iloc[i-2]:
             gap = df['Low'].iloc[i-2] - df['High'].iloc[i]
             if gap < atr * min_size_ratio:
@@ -202,13 +190,11 @@ def _detect_fvgs(df, atr, min_size_ratio=0.3):
 
 
 def _detect_eq_levels(df, atr, lookback=80, tolerance_ratio=0.2):
-    """EQH/EQL: جستجوی جفت swing نزدیک به هم"""
     eq_levels = []
     tol = atr * tolerance_ratio
     recent = df.tail(lookback)
     swing_highs, swing_lows = _find_swings(recent, lookback=3)
 
-    # EQH
     for a in range(len(swing_highs)):
         for b in range(a + 1, len(swing_highs)):
             if abs(swing_highs[a][1] - swing_highs[b][1]) < tol:
@@ -222,7 +208,6 @@ def _detect_eq_levels(df, atr, lookback=80, tolerance_ratio=0.2):
         if len(eq_levels) >= 2:
             break
 
-    # EQL
     for a in range(len(swing_lows)):
         for b in range(a + 1, len(swing_lows)):
             if abs(swing_lows[a][1] - swing_lows[b][1]) < tol:
@@ -268,12 +253,10 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
         df.rename(columns={'open': 'Open', 'high': 'High',
                            'low': 'Low', 'close': 'Close'}, inplace=True)
 
-        # ✅ اصلاح: entry از کندل بسته‌شده آخری (نه کندل جاری)
-        current_close = df['Close'].iloc[-1]      # برای نمایش قیمت
-        last_closed = df['Close'].iloc[-2]        # برای entry
+        current_close = df['Close'].iloc[-1]
+        last_closed = df['Close'].iloc[-2]
         digits = 2 if "XAU" in symbol else 5
 
-        # اندیکاتورها
         df['ema50'] = df['Close'].ewm(span=50, adjust=False).mean()
         df['ema200'] = df['Close'].ewm(span=200, adjust=False).mean()
         macro_trend = "BULLISH" if df['ema50'].iloc[-1] > df['ema200'].iloc[-1] else "BEARISH"
@@ -287,7 +270,6 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
             return None, None, "⚠️ ATR هنوز محاسبه نشده."
         min_dist = 5.0 if "XAU" in symbol else 0.0010
 
-        # فیلتر DXY
         dxy_warning = ""
         if dxy_filter:
             try:
@@ -305,17 +287,11 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
             except Exception:
                 pass
 
-        # ✅ ساختار
         structure, bos_choch, swing_high, swing_low = _detect_structure(df, atr)
-
-        # ✅ سطوح EQH/EQL
         eq_levels = _detect_eq_levels(df, atr)
-
-        # ✅ OB و FVG
         obs = _detect_obs(df, atr)
         fvgs = _detect_fvgs(df, atr)
 
-        # ---- امتیازدهی ----
         score = 0
         reasons = []
 
@@ -362,7 +338,6 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
             score += 2
 
             prop_setup = False
-            # ✅ فقط اگر Asian کامل شده باشه (ساعت UTC >= 7)
             if datetime.utcnow().hour >= 7:
                 today = df.index[-1].date()
                 asian_data = df[(df.index.date == today) & (df.index.hour < 7)]
@@ -387,11 +362,9 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
             if not reasons:
                 reasons.append("شرایط پراپ فراهم نیست")
 
-        # ---- سیگنال ----
         signal = "WAIT (منتظر بمانید)"
         entry = sl = tp1 = tp2 = tp3 = tp4 = tp5 = tp6 = tp7 = None
 
-        # ✅ شرط ورود یکسان
         min_score = 6
         if score >= min_score:
             direction = None
@@ -445,66 +418,14 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
         }, None
     except Exception as e:
         return None, None, str(e)
+
+
 # ==========================================
-# بخش ۴: رسم چارت
+# بخش ۴: رسم چارت (نسخه پایدار)
 # ==========================================
 def generate_chart(df, sd):
     try:
         mc = mpf.make_marketcolors(up='#3b82f6', down='#9ca3af', edge='inherit', wick='inherit')
-        s = mpf.make_mpf_style(marketcolors=mc, gridstyle='-', y_on_right=True, facecolor='white', edgecolor='white', figcolor='white', gridcolor='#F0F0F0', rc={'axes.labelcolor': 'black', 'xtick.color': 'black', 'ytick.color': 'black', 'font.size': 10})
-        
-        plot_data = df.tail(150).copy() 
-        fig, axes = mpf.plot(plot_data, type='candle', style=s, volume=False, returnfig=True, figsize=(14, 7), scale_padding={'left': 0.1, 'right': 0.25, 'top': 1, 'bottom': 1}, xrotation=0)
-        ax = axes[0]
-        ax.set_xticklabels([])
-        offset, end_x = len(df) - 150, 149
-
-        for ob in sd['obs']:
-            start_x = ob['idx'] - offset
-            if start_x >= 0:
-                y_bot, y_top = ob['zone']
-                ax.add_patch(patches.Rectangle((start_x, y_bot), end_x - start_x, y_top - y_bot, linewidth=0.8, edgecolor='black', facecolor='none', zorder=1))
-                ax.text(start_x + 1, (y_top+y_bot)/2, f"OB ({ob['type']} - {ob['status']})", fontsize=8, color='black', ha='left', va='center', zorder=3)
-
-        for fvg in sd['fvgs']:
-            start_x = fvg['idx'] - offset
-            if start_x >= 0:
-                y_bot, y_top = fvg['zone']
-                ax.add_patch(patches.Rectangle((start_x, y_bot), end_x - start_x, y_top - y_bot, linewidth=0.8, edgecolor='black', facecolor='none', zorder=1))
-                ax.text(start_x + 1, (y_top+y_bot)/2, f"FVG ({fvg['status']})", fontsize=8, color='black', ha='left', va='center', zorder=3)
-
-        for eq in sd['eq_levels']:
-            s_x = eq['strt_idx'] - offset
-            e_x = eq['end_idx'] - offset
-            if s_x >= 0:
-                ax.plot([s_x, e_x], [eq['level'], eq['level']], color='#9C27B0', linewidth=1.5, zorder=2)
-                ax.text(e_x, eq['level'], f" {eq['type']} ", fontsize=9, color='white', bbox=dict(facecolor='#9C27B0', edgecolor='none'), ha='right', va='bottom')
-
-        if sd['bos']:
-            bc = sd['bos']
-            ax.axhline(y=bc['level'], color=bc['color'], linestyle='-', linewidth=1.5, zorder=2)
-            ax.text(end_x, bc['level'], f" {bc['type']} ", fontsize=10, fontweight='bold', color='white', bbox=dict(facecolor=bc['color'], edgecolor='none'), ha='right', va='bottom')
-
-        if sd['entry']:
-            tp_colors = ['#4CAF50', '#4CAF50', '#4CAF50', '#8BC34A', '#8BC34A', '#CDDC39', '#CDDC39']
-            for name, val, col in zip(["E", "SL", "TP1", "TP2", "TP3", "TP4", "TP5", "TP6", "TP7"], 
-                                      [sd['entry'], sd['sl'], sd['tp1'], sd['tp2'], sd['tp3'], sd['tp4'], sd['tp5'], sd['tp6'], sd['tp7']], 
-                                      ['#FF9800', '#F44336'] + tp_colors):
-                if val is not None:
-                    ax.axhline(y=val, color=col, linestyle='--', linewidth=1.2, zorder=2)
-                    ax.text(end_x, val, f" {name}: {val:.{sd['digits']}f} ", fontsize=9, color='white', bbox=dict(facecolor=col, edgecolor='none'), ha='right', va='bottom')
-
-        buf = io.BytesIO()
-        plt.savefig(buf, dpi=200, bbox_inches='tight', facecolor=fig.get_facecolor())
-        buf.seek(0)
-        plt.close(fig)
-        return buf
- 
-        # ─── استایل ───
-        mc = mpf.make_marketcolors(
-            up='#3b82f6', down='#9ca3af',
-            edge='inherit', wick='inherit'
-        )
         s = mpf.make_mpf_style(
             marketcolors=mc, gridstyle='-', y_on_right=True,
             facecolor='white', edgecolor='white', figcolor='white',
@@ -513,7 +434,6 @@ def generate_chart(df, sd):
                 'ytick.color': 'black', 'font.size': 10}
         )
 
-        # ─── آماده‌سازی دیتا (با پاکسازی ستون‌های اضافی) ───
         plot_cols = ['Open', 'High', 'Low', 'Close']
         if 'Volume' in df.columns and df['Volume'].notna().any() and (df['Volume'] != 0).any():
             plot_cols.append('Volume')
@@ -524,7 +444,7 @@ def generate_chart(df, sd):
 
         fig, axes = mpf.plot(
             plot_data, type='candle', style=s,
-            volume=('Volume' in plot_cols),
+            volume=False,
             returnfig=True, figsize=(14, 7),
             scale_padding={'left': 0.1, 'right': 0.25, 'top': 1, 'bottom': 1},
             xrotation=0
@@ -532,18 +452,15 @@ def generate_chart(df, sd):
         ax = axes[0]
         ax.set_xticklabels([])
 
-        # ─── محاسبه offset به‌درستی (رفع باگ len(df)<150) ───
         offset = len(df) - n_plot
         end_x = n_plot - 1
 
         def safe_x(idx):
-            """ایندکس رو به مختصات چارت تبدیل کن، اگه بیرونه None برگردون"""
             x = idx - offset
             if x < 0 or x > end_x:
                 return None
             return x
 
-        # ─── OB ───
         for ob in sd.get('obs', []):
             try:
                 x = safe_x(ob['idx'])
@@ -557,15 +474,12 @@ def generate_chart(df, sd):
                     linewidth=0.8, edgecolor='black',
                     facecolor='none', zorder=1
                 ))
-                ax.text(
-                    x + 1, (y_top + y_bot) / 2,
-                    f"OB ({ob['type']} - {ob['status']})",
-                    fontsize=8, color='black', ha='left', va='center', zorder=3
-                )
+                ax.text(x + 1, (y_top + y_bot) / 2,
+                        f"OB ({ob['type']} - {ob['status']})",
+                        fontsize=8, color='black', ha='left', va='center', zorder=3)
             except Exception as e:
                 print("OB render skip:", e)
 
-        # ─── FVG ───
         for fvg in sd.get('fvgs', []):
             try:
                 x = safe_x(fvg['idx'])
@@ -579,15 +493,12 @@ def generate_chart(df, sd):
                     linewidth=0.8, edgecolor='black',
                     facecolor='none', zorder=1
                 ))
-                ax.text(
-                    x + 1, (y_top + y_bot) / 2,
-                    f"FVG ({fvg['status']})",
-                    fontsize=8, color='black', ha='left', va='center', zorder=3
-                )
+                ax.text(x + 1, (y_top + y_bot) / 2,
+                        f"FVG ({fvg['status']})",
+                        fontsize=8, color='black', ha='left', va='center', zorder=3)
             except Exception as e:
                 print("FVG render skip:", e)
 
-        # ─── EQH/EQL ───
         for eq in sd.get('eq_levels', []):
             try:
                 s_x = safe_x(eq['start_idx'])
@@ -598,31 +509,25 @@ def generate_chart(df, sd):
                     e_x = end_x
                 ax.plot([s_x, e_x], [eq['level'], eq['level']],
                         color='#9C27B0', linewidth=1.5, zorder=2)
-                ax.text(
-                    e_x, eq['level'], f" {eq['type']} ",
-                    fontsize=9, color='white',
-                    bbox=dict(facecolor='#9C27B0', edgecolor='none'),
-                    ha='right', va='bottom'
-                )
+                ax.text(e_x, eq['level'], f" {eq['type']} ",
+                        fontsize=9, color='white',
+                        bbox=dict(facecolor='#9C27B0', edgecolor='none'),
+                        ha='right', va='bottom')
             except Exception as e:
                 print("EQ render skip:", e)
 
-        # ─── BOS/CHoCH ───
         bos = sd.get('bos')
         if bos and isinstance(bos, dict) and 'level' in bos:
             try:
                 ax.axhline(y=bos['level'], color=bos.get('color', '#00E676'),
                            linestyle='-', linewidth=1.5, zorder=2)
-                ax.text(
-                    end_x, bos['level'], f" {bos.get('type', 'BOS')} ",
-                    fontsize=10, fontweight='bold', color='white',
-                    bbox=dict(facecolor=bos.get('color', '#00E676'), edgecolor='none'),
-                    ha='right', va='bottom'
-                )
+                ax.text(end_x, bos['level'], f" {bos.get('type', 'BOS')} ",
+                        fontsize=10, fontweight='bold', color='white',
+                        bbox=dict(facecolor=bos.get('color', '#00E676'), edgecolor='none'),
+                        ha='right', va='bottom')
             except Exception as e:
                 print("BOS render skip:", e)
 
-        # ─── Entry / SL / TP ───
         if sd.get('entry') is not None:
             try:
                 tp_colors = ['#4CAF50', '#4CAF50', '#4CAF50',
@@ -644,16 +549,13 @@ def generate_chart(df, sd):
                         continue
                     ax.axhline(y=val, color=col, linestyle='--',
                                linewidth=1.2, zorder=2)
-                    ax.text(
-                        end_x, val, f" {name}: {val:.{digits}f} ",
-                        fontsize=9, color='white',
-                        bbox=dict(facecolor=col, edgecolor='none'),
-                        ha='right', va='bottom'
-                    )
+                    ax.text(end_x, val, f" {name}: {val:.{digits}f} ",
+                            fontsize=9, color='white',
+                            bbox=dict(facecolor=col, edgecolor='none'),
+                            ha='right', va='bottom')
             except Exception as e:
                 print("Entry/SL/TP render skip:", e)
 
-        # ─── ذخیره ───
         buf = io.BytesIO()
         fig.savefig(buf, dpi=200, bbox_inches='tight',
                     facecolor=fig.get_facecolor())
@@ -664,10 +566,53 @@ def generate_chart(df, sd):
     except Exception as e:
         import traceback
         print("Chart Err:", e)
-        return traceback.format_exc()
+        print(traceback.format_exc())
+        try:
+            plt.close('all')
+        except:
+            pass
+        return None
+
+
+def generate_trade_chart(df, trade):
+    try:
+        idx = trade['idx']
+        start_idx = max(0, idx - 20)
+        end_idx = min(len(df), idx + 40)
+        slice_df = df.iloc[start_idx:end_idx].copy()
+        entry_pos = idx - start_idx
+
+        mc = mpf.make_marketcolors(up='#3b82f6', down='#9ca3af', edge='inherit', wick='inherit')
+        s = mpf.make_mpf_style(marketcolors=mc, gridstyle='-', y_on_right=True, facecolor='white', edgecolor='white', figcolor='white', gridcolor='#F0F0F0', rc={'axes.labelcolor': 'black', 'xtick.color': 'black', 'ytick.color': 'black', 'font.size': 8})
+
+        fig, axes = mpf.plot(slice_df, type='candle', style=s, volume=False, returnfig=True, figsize=(8, 4))
+        ax = axes[0]
+        ax.set_xticklabels([])
+
+        end_x_pos = len(slice_df) - 1
+        ax.plot([entry_pos, end_x_pos], [trade['entry'], trade['entry']], color='#FF9800', linestyle='--', linewidth=1.5)
+        ax.plot([entry_pos, end_x_pos], [trade['sl'], trade['sl']], color='#F44336', linestyle='--', linewidth=1.5)
+        
+        tp_colors = ['#4CAF50', '#4CAF50', '#4CAF50', '#8BC34A', '#8BC34A', '#CDDC39', '#CDDC39']
+        tps = [trade['tp1'], trade['tp2'], trade['tp3'], trade['tp4'], trade['tp5'], trade['tp6'], trade['tp7']]
+        
+        for i, tp in enumerate(tps):
+            if tp:
+                ax.plot([entry_pos, end_x_pos], [tp, tp], color=tp_colors[i], linestyle='--', linewidth=1.0)
+
+        ax.plot([entry_pos, end_x_pos], [trade['exit'], trade['exit']], color='#2196F3', linestyle='-', linewidth=2.0)
+
+        buf = io.BytesIO()
+        fig.savefig(buf, dpi=150, bbox_inches='tight', facecolor=fig.get_facecolor())
+        buf.seek(0)
+        plt.close(fig)
+        return buf
+    except Exception as e:
+        print("Trade Chart Error:", e)
+        return None
 
 # ==========================================
-# بخش ۵: بک‌تست (منطق State Machine بدون محدودیت زمانی)
+# بخش ۵: بک‌تست
 # ==========================================
 def calc_pips_signed(symbol, entry, exit_price, signal):
     multiplier = 1
@@ -727,7 +672,7 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         max_dd = 0.0
         
         skip_until_idx = 50
-        state = 0 # 0: Search Sweep, 1: Wait BOS, 2: Wait OB Retrace
+        state = 0
         sweep_dir = None
         ob_zone = None
         sweep_low_level = 0
@@ -741,16 +686,12 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
             atr = df['ATR'].iloc[i]
             ema50 = df['EMA50'].iloc[i]
             ema200 = df['EMA200'].iloc[i]
-            hour = df['Hour'].iloc[i]
             
             if pd.isna(atr) or pd.isna(ema50) or pd.isna(ema200): continue
             
             trend = "BULLISH" if ema50 > ema200 else "BEARISH"
             
-            # ---------------- STATE MACHINE ----------------
-            
             if state == 0:
-                # مرحله 1: شکار نقدینگی (Sweep)
                 recent_high = df['High'].iloc[max(0, i-30):i].max()
                 recent_low = df['Low'].iloc[max(0, i-30):i].min()
                 a_high = df['High_asian'].iloc[i]
@@ -763,7 +704,7 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                     elif trend == "BEARISH" and not pd.isna(a_high):
                         if df['High'].iloc[i] > a_high and close < a_high:
                             state = 1; sweep_dir = "BEARISH"; sweep_high_level = df['High'].iloc[i]
-                else: # ICT, SMC, COMBINED
+                else:
                     if trend == "BULLISH":
                         if df['Low'].iloc[i] < recent_low and close > recent_low:
                             state = 1; sweep_dir = "BULLISH"; sweep_low_level = df['Low'].iloc[i]
@@ -772,16 +713,13 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                             state = 1; sweep_dir = "BEARISH"; sweep_high_level = df['High'].iloc[i]
                             
             elif state == 1:
-                # مرحله 2: انتظار برای BOS (بدون محدودیت زمانی)
                 if sweep_dir == "BULLISH":
-                    # اگر قیمت از کف شکار شده پایین‌تر رفت، ستاپ باطل میشه
                     if close < sweep_low_level:
                         state = 0
                     else:
                         recent_high = df['High'].iloc[max(0, i-30):i].max()
                         if close > recent_high:
                             state = 2
-                            # پیدا کردن OB (آخرین کندل نزولی قبل از BOS)
                             for k in range(i-1, i-15, -1):
                                 if df['Close'].iloc[k] < df['Open'].iloc[k]:
                                     ob_zone = (df['Low'].iloc[k], df['High'].iloc[k])
@@ -799,17 +737,14 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                                     break
                                     
             elif state == 2:
-                # مرحله 3: انتظار برگشت به OB
                 if sweep_dir == "BULLISH" and ob_zone:
                     if df['Low'].iloc[i] <= ob_zone[1] and close > ob_zone[0]:
-                        # ورود به معامله!
                         entry = close
                         sl = ob_zone[0] - (0.2 if "XAU" in symbol else 0.0002)
                         risk = abs(entry - sl)
                         
                         tp1, tp2, tp3, tp4, tp5, tp6, tp7 = [entry + (risk * x) for x in [2,3,4,5,6,7,8]]
                         
-                        # شبیه‌سازی معامله
                         future = df.iloc[i:i+500]
                         current_sl = sl
                         max_tp = 0
@@ -841,7 +776,7 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                                 outcome = "Time Exit"
                                 
                         skip_until_idx = i + exit_pos + 1
-                        state = 0 # ریست برای معامله بعدی
+                        state = 0
                         
                         pips = calc_pips_signed(symbol, entry, exit_price, "BUY")
                         sl_pips = calc_pips_signed(symbol, entry, sl, "BUY")
@@ -1027,15 +962,13 @@ async def show_bt_details(query, context, page):
         kb.append(nav_buttons)
     kb.append([InlineKeyboardButton("🔙 بازگشت به آمار", callback_data="menu_backtest")])
     
+    try:
         await query.message.edit_text(msg, reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
         
         for i in range(start_idx, end_idx):
             t = trades[i]
-            chart = generate_chart(df, sd)
-if chart and not isinstance(chart, str):
-    await query.message.reply_photo(photo=chart)
-elif isinstance(chart, str):
-    await query.message.reply_text(f"⚠️ خطای چارت:\n```\n{chart[-1000:]}\n```", parse_mode='Markdown')
+            chart_buf = generate_trade_chart(df, t)
+            if chart_buf:
                 caption = f"📈 {t['signal']} | {t['outcome']} | Pips: {t['pips']:.1f}"
                 await context.bot.send_photo(chat_id=query.message.chat_id, photo=chart_buf, caption=caption)
                 
@@ -1290,8 +1223,12 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         msg = generate_message(sd)
         await query.message.reply_text(msg, parse_mode='Markdown')
+        
         chart = generate_chart(df, sd)
-        if chart: await query.message.reply_photo(photo=chart)
+        if chart:
+            await query.message.reply_photo(photo=chart)
+        else:
+            await query.message.reply_text("⚠️ ساخت چارت با خطا مواجه شد. (لاگ Railway رو چک کن)")
 
         context.user_data['last_signal'] = sd
         kb = [
@@ -1413,7 +1350,7 @@ async def daily_report_job(context: ContextTypes.DEFAULT_TYPE):
     conn.close()
 
 # ==========================================
-# بخش ۸: هندلر متن‌ها (State Machine)
+# بخش ۸: هندلر متن‌ها
 # ==========================================
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
