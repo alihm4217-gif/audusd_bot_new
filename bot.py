@@ -512,8 +512,8 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
             if pd.isna(atr) or pd.isna(ema50) or pd.isna(ema200):
                 i += 1; continue
             trend = "BULLISH" if ema50 > ema200 else "BEARISH"
-            recent_high = df['High'].iloc[max(0, i-30):i].max()
-            recent_low = df['Low'].iloc[max(0, i-30):i].min()
+            recent_high = df['High'].iloc[max(0, i-10):i].max()
+            recent_low = df['Low'].iloc[max(0, i-10):i].min()
             sweep_dir = None; sweep_level = 0
             if strategy == "PROP" and has_asian:
                 a_high = df['High_asian'].iloc[i]; a_low = df['Low_asian'].iloc[i]
@@ -540,11 +540,11 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                 if pd.isna(j_atr): continue
                 if sweep_dir == "BULLISH":
                     if j_close < sweep_level - (j_atr * 1.5): break
-                    if j_close > recent_high:
+                    if j_close > recent_high - (j_atr * 0.3):
                         bos_idx = j; break
                 else:
                     if j_close > sweep_level + (j_atr * 1.5): break
-                    if j_close < recent_low:
+                    if j_close < recent_low + (j_atr * 0.3):
                         bos_idx = j; break
             if bos_idx is None:
                 i += 1; continue
