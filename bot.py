@@ -739,49 +739,49 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                             sweep_high_level = df['High'].iloc[i]
                             debug["sweeps"] += 1
 
-            elif state == 1:
-    if sweep_dir == "BULLISH":
-        if close < sweep_low_level - (atr * 0.3):
-            state = 0
-            sweep_dir = None
-            debug["invalidated"] += 1
-        else:
-            pre_sweep_high = df['High'].iloc[max(0, i-15):i-1].max() if i > 1 else 0
-            if close > pre_sweep_high:
-                state = 2
-                debug["bos"] += 1
-                ob_zone = None
-                for k in range(i-1, max(i-15, 0), -1):
-                    if df['Close'].iloc[k] < df['Open'].iloc[k]:
-                        ob_zone = (df['Low'].iloc[k], df['High'].iloc[k])
-                        break
-                if ob_zone is None:
-                    state = 0
-                    sweep_dir = None
-                    debug["ob_missed"] += 1
-                else:
-                    debug["ob_found"] += 1
-    elif sweep_dir == "BEARISH":
-        if close > sweep_high_level + (atr * 0.3):
-            state = 0
-            sweep_dir = None
-            debug["invalidated"] += 1
-        else:
-            pre_sweep_low = df['Low'].iloc[max(0, i-15):i-1].min() if i > 1 else 999999
-            if close < pre_sweep_low:
-                state = 2
-                debug["bos"] += 1
-                ob_zone = None
-                for k in range(i-1, max(i-15, 0), -1):
-                    if df['Close'].iloc[k] > df['Open'].iloc[k]:
-                        ob_zone = (df['Low'].iloc[k], df['High'].iloc[k])
-                        break
-                if ob_zone is None:
-                    state = 0
-                    sweep_dir = None
-                    debug["ob_missed"] += 1
-                else:
-                    debug["ob_found"] += 1
+           elif state == 1:
+               if sweep_dir == "BULLISH":
+                   if close < sweep_low_level - (atr * 0.3):
+                       state = 0                               
+                       sweep_dir = None
+                       debug["invalidated"] += 1
+                   else:
+                       pre_sweep_high = df['High'].iloc[max(0, i-15):i-1].max() if i > 1 else 0
+                       if close > pre_sweep_high:
+                           state = 2
+                           debug["bos"] += 1
+                           ob_zone = None
+                           for k in range(i-1, max(i-15, 0), -1):
+                               if df['Close'].iloc[k] < df['Open'].iloc[k]:
+                                   ob_zone = (df['Low'].iloc[k], df['High'].iloc[k])
+                                   break
+                           if ob_zone is None:
+                               state = 0
+                               sweep_dir = None
+                               debug["ob_missed"] += 1
+                           else:
+                               debug["ob_found"] += 1
+               elif sweep_dir == "BEARISH":
+                   if close > sweep_high_level + (atr * 0.3):
+                       state = 0
+                       sweep_dir = None
+                       debug["invalidated"] += 1
+                   else:
+                       pre_sweep_low = df['Low'].iloc[max(0, i-15):i-1].min() if i > 1 else 999999
+                       if close < pre_sweep_low:
+                           state = 2
+                           debug["bos"] += 1
+                           ob_zone = None
+                           for k in range(i-1, max(i-15, 0), -1):
+                               if df['Close'].iloc[k] > df['Open'].iloc[k]:
+                                   ob_zone = (df['Low'].iloc[k], df['High'].iloc[k])
+                                   break
+                           if ob_zone is None:
+                               state = 0
+                               sweep_dir = None
+                               debug["ob_missed"] += 1
+                           else:
+                               debug["ob_found"] += 1
 
             elif state == 2:
                 entry = None
