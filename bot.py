@@ -176,30 +176,69 @@ def find_swings(df, left=3, right=3):
     return highs, lows
 
 
+def _structure_events(df, left=3, right=3):
+    """Return confirmed swing-break events without using pivots before right-side confirmation."""
+    highs, lows = find_swings(df, left, right)
+    high_by_confirm = {}
+    low_by_confirm = {}
+    for idx, price in highs:
+        high_by_confirm.setdefault(idx + right, []).append((idx, price))
+    for idx, price in lows:
+        low_by_confirm.setdefault(idx + right, []).append((idx, price))
+
+    active_high = active_low = None
+    broken_high_idx = broken_low_idx = None
+    last_direction = None
+    events = []
+    for i in range(1, len(df)):
+        for pivot in high_by_confirm.get(i, []):
+            active_high = pivot
+        for pivot in low_by_confirm.get(i, []):
+            active_low = pivot
+        previous_close = float(df["Close"].iloc[i - 1])
+        close = float(df["Close"].iloc[i])
+        bullish = (active_high is not None and active_high[0] != broken_high_idx
+                   and previous_close <= active_high[1] and close > active_high[1])
+        bearish = (active_low is not None and active_low[0] != broken_low_idx
+                   and previous_close >= active_low[1] and close < active_low[1])
+        # If one candle closes through both opposing swing levels, direction is ambiguous.
+        if bullish == bearish:
+            continue
+        direction = "BULLISH" if bullish else "BEARISH"
+        pivot = active_high if bullish else active_low
+        if bullish:
+            broken_high_idx = pivot[0]
+        else:
+            broken_low_idx = pivot[0]
+        event_type = "CHoCH" if last_direction and direction != last_direction else "BOS"
+        events.append({"idx": i, "direction": direction, "type": event_type,
+                       "level": float(pivot[1]),
+                       "color": "#2563eb" if bullish else "#6b7280"})
+        last_direction = direction
+    return events, active_high, active_low
+
+
 def detect_structure(df):
-    """Detect a fresh, candle-close break; do not repeat BOS while price remains beyond a swing."""
-    highs, lows = find_swings(df)
-    if len(df) < 2:
+    """Classify the latest confirmed close-break as BOS or CHoCH."""
+    if len(df) < 12:
         return "RANGING", None, None, None
-    last = df.iloc[-1]
-    previous = df.iloc[-2]
-    # Exclude pivots that have not had their full right-side confirmation window.
-    prior_highs = [(i, p) for i, p in highs if i < len(df) - 4]
-    prior_lows = [(i, p) for i, p in lows if i < len(df) - 4]
-    sh = prior_highs[-1] if prior_highs else None
-    sl = prior_lows[-1] if prior_lows else None
-    # A BOS is an event (cross from one side to the other), not a permanent state.
-    if sh and previous["Close"] <= sh[1] and last["Close"] > sh[1]:
-        return "BULLISH", {"type": "BOS", "level": sh[1], "color": "#2563eb"}, sh, sl
-    if sl and previous["Close"] >= sl[1] and last["Close"] < sl[1]:
-        return "BEARISH", {"type": "BOS", "level": sl[1], "color": "#6b7280"}, sh, sl
-    return "RANGING", None, sh, sl
+    events, swing_high, swing_low = _structure_events(df)
+    latest = events[-1] if events and events[-1]["idx"] == len(df) - 1 else None
+    if latest is None:
+        return "RANGING", None, swing_high, swing_low
+    return latest["direction"], {k: v for k, v in latest.items() if k != "idx"}, swing_high, swing_low
 
 
 def detect_order_blocks(df, lookback=LOOKBACK_ZONES, max_zones=8):
+    """Detect OBs only when the displacement candle also breaks confirmed structure."""
     obs = []
     start = max(3, len(df) - lookback)
+    structure_events, _, _ = _structure_events(df)
+    break_events = {event["idx"]: event for event in structure_events}
     for impulse_idx in range(start, len(df)):
+        event = break_events.get(impulse_idx)
+        if event is None:
+            continue
         candle = df.iloc[impulse_idx]
         atr = candle["ATR"]
         if not np.isfinite(atr) or atr <= 0:
@@ -207,7 +246,10 @@ def detect_order_blocks(df, lookback=LOOKBACK_ZONES, max_zones=8):
         body = abs(candle["Close"] - candle["Open"])
         if body < 1.2 * atr:
             continue
-        direction = "Bullish" if candle["Close"] > candle["Open"] else "Bearish"
+        direction = "Bullish" if event["direction"] == "BULLISH" else "Bearish"
+        candle_direction = "Bullish" if candle["Close"] > candle["Open"] else "Bearish"
+        if direction != candle_direction:
+            continue
         # آخرین کندل مخالف در سه کندل قبل از حرکت پرقدرت
         source_idx = None
         for j in range(impulse_idx - 1, max(impulse_idx - 4, -1), -1):
@@ -278,19 +320,65 @@ def detect_liquidity_sweep(df, levels):
     return None
 
 
+def drop_incomplete_last_candle(df, interval, now=None):
+    """Drop the newest bar only when its timestamp proves it is still forming.
+
+    Biquote timestamps are treated as candle-open times. If timestamps are absent,
+    callers must not silently pretend the final bar is closed.
+    """
+    if not isinstance(df.index, pd.DatetimeIndex) or len(df) == 0:
+        raise ValueError("برای تأیید بسته‌شدن کندل، timestamp معتبر از منبع داده لازم است")
+    delta = timeframe_delta(interval)
+    now = now or pd.Timestamp.now(tz="UTC")
+    last_time = df.index[-1]
+    if last_time.tzinfo is None:
+        last_time = last_time.tz_localize("UTC")
+    else:
+        last_time = last_time.tz_convert("UTC")
+    if last_time + delta > now:
+        closed = df.iloc[:-1].copy()
+        if len(closed) < 60:
+            raise ValueError("پس از حذف کندل در حال تشکیل، داده بسته‌شده کافی نیست")
+        return closed
+    return df.copy()
+
+
 def get_mtf_context(symbol):
-    try:
-        higher = add_indicators(fetch_ohlc(symbol, "4h", 350))
-        # Biquote's H4 rolling history is about 180 bars; EMA200 would be under-sampled.
-        higher["EMA100"] = higher["Close"].ewm(span=100, adjust=False).mean()
-        last = higher.iloc[-1]
-        if last["EMA50"] > last["EMA100"]:
-            return "BULLISH"
-        if last["EMA50"] < last["EMA100"]:
-            return "BEARISH"
-    except Exception as exc:
-        log.warning("MTF unavailable for %s: %s", symbol, exc)
-    return "UNAVAILABLE"
+    """Require 4H and 1H EMA50/EMA100 agreement; never infer missing context."""
+    directions = {}
+    for tf, limit in (("4h", 350), ("1h", 500)):
+        try:
+            raw = fetch_ohlc(symbol, tf, limit)
+            higher = add_indicators(drop_incomplete_last_candle(raw, tf))
+            higher["EMA100"] = higher["Close"].ewm(span=100, adjust=False).mean()
+            last = higher.iloc[-1]
+            directions[tf] = ("BULLISH" if last["EMA50"] > last["EMA100"]
+                              else "BEARISH" if last["EMA50"] < last["EMA100"] else "NEUTRAL")
+        except Exception as exc:
+            log.warning("%s MTF unavailable for %s: %s", tf, symbol, exc)
+            return "UNAVAILABLE"
+    if directions["4h"] == directions["1h"] and directions["4h"] in ("BULLISH", "BEARISH"):
+        return directions["4h"]
+    return "MIXED"
+
+
+def historical_mtf_context(ohlc_4h, ohlc_1h, signal_close_time):
+    """Return 4H/1H direction using only candles fully closed by signal_close_time."""
+    directions = []
+    for frame, tf in ((ohlc_4h, "4h"), (ohlc_1h, "1h")):
+        if not isinstance(frame.index, pd.DatetimeIndex):
+            return "UNAVAILABLE"
+        close_times = frame.index + timeframe_delta(tf)
+        available = frame.loc[close_times <= signal_close_time]
+        if len(available) < 100:
+            return "UNAVAILABLE"
+        close = available["Close"]
+        ema50 = close.ewm(span=50, adjust=False).mean().iloc[-1]
+        ema100 = close.ewm(span=100, adjust=False).mean().iloc[-1]
+        directions.append("BULLISH" if ema50 > ema100 else "BEARISH" if ema50 < ema100 else "NEUTRAL")
+    if directions[0] == directions[1] and directions[0] in ("BULLISH", "BEARISH"):
+        return directions[0]
+    return "MIXED"
 
 
 def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE", drop_last=False):
@@ -366,13 +454,26 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
     else:  # COMBINED
         zone_confirmation = has_ob or has_fvg
     # شروط اجباری؛ امتیاز بالا به‌تنهایی سیگنال نمی‌سازد.
-    # در PROP هم‌جهتی 4H اجباری است؛ در سایر روش‌ها 4H مخالف، ورود را مسدود می‌کند.
-    mtf_not_opposed = mtf not in ("BULLISH", "BEARISH") or mtf == direction
-    mtf_required = strategy != "PROP" or mtf == direction
+    # همه روش‌ها برای ورود به هم‌جهتی 4H و 1H نیاز دارند.
+    mtf_aligned = mtf == direction
     direction_confirmed = direction is not None and trend == direction
     momentum_confirmed = body >= 0.8 * atr
+    # سیگنال فقط با توافق واقعی 4H و 1H صادر می‌شود؛ MIXED/UNAVAILABLE مسدود است.
+    def distance_to_nearest_zone(zones):
+        return min((max(lo - price, 0.0, price - hi) for lo, hi in zones), default=float("inf"))
+
+    ob_distance = distance_to_nearest_zone([z["zone"] for z in aligned_obs])
+    fvg_distance = distance_to_nearest_zone([z["zone"] for z in aligned_fvgs])
+    if strategy == "SMC":
+        late_entry_ok = ob_distance <= 2.5 * atr
+    elif strategy == "ICT":
+        late_entry_ok = fvg_distance <= 2.5 * atr
+    elif strategy == "PROP":
+        late_entry_ok = max(ob_distance, fvg_distance) <= 2.5 * atr
+    else:
+        late_entry_ok = min(ob_distance, fvg_distance) <= 2.5 * atr
     mandatory = bool(direction_confirmed and momentum_confirmed and zone_confirmation
-                     and mtf_not_opposed and mtf_required)
+                     and mtf_aligned and late_entry_ok)
     if mandatory and score >= 65:
         entry = price
         risk = float(settings.get("atr_mult", 1.5)) * atr
@@ -399,6 +500,8 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
             elif strategy == "PROP": reasons.append("برای PROP، OB و FVG و Sweep و هم‌جهتی 4H هم‌زمان تأیید نشده‌اند")
             else: reasons.append("OB یا FVG معتبر هم‌جهت برای تأیید ورود وجود ندارد")
         if body < 0.8 * atr: reasons.append("قدرت کندل تأیید برای ورود کافی نیست")
+        if not mtf_aligned: reasons.append("هم‌جهتی هم‌زمان 4H و 1H تأیید نشد یا داده آن‌ها در دسترس نیست")
+        if not late_entry_ok: reasons.append("قیمت بیش از ۲.۵ ATR از نزدیک‌ترین زون هم‌جهت فاصله گرفته؛ ورود دیرهنگام مسدود شد")
         if score < 65: reasons.append("امتیاز هم‌خوانی به حداقل ۶۵ نرسیده است")
 
     digits = 2 if "XAU" in symbol else (3 if "JPY" in symbol else 5)
@@ -407,6 +510,7 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
         "obs": obs, "fvgs": fvgs, "bos": bos, "trend": trend, "mtf": mtf,
         "eq_levels": eq_levels, "liquidity_sweep": liquidity_sweep, "score": score, "reasons": reasons, "digits": digits,
         "symbol": symbol, "tf": interval, "strategy": strategy, "atr": atr,
+        "current_price": float(price),
         "pd_zone": pd_zone, "dealing_high": dealing_high, "dealing_low": dealing_low,
         "asof": str(work.index[-1])
     }
@@ -415,9 +519,10 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
 def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=0):
     try:
         settings = get_user_settings(user_id) if user_id else {"atr_mult": 1.5, "rr_ratio": 2.0, "dxy_filter": 0}
-        df = fetch_ohlc(symbol, interval, 600)
+        raw_df = fetch_ohlc(symbol, interval, 600)
+        df = drop_incomplete_last_candle(raw_df, interval)
         mtf = get_mtf_context(symbol)
-        sd = analyze_dataframe(df, symbol, interval, strategy, settings, mtf)
+        sd = analyze_dataframe(df, symbol, interval, strategy, settings, mtf, drop_last=False)
         return df, sd, None
     except Exception as exc:
         log.exception("Analysis failed")
@@ -500,12 +605,23 @@ def timeframe_delta(tf):
             "1d": timedelta(days=1)}[tf]
 
 
-def run_backtest(symbol, tf, months, strategy, user_id):
+def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0, risk_pct=1.0):
     try:
+        initial_balance = float(initial_balance)
+        risk_pct = float(risk_pct)
+        if not np.isfinite(initial_balance) or initial_balance <= 0:
+            return "⚠️ سرمایه اولیه باید عددی بزرگ‌تر از صفر باشد."
+        if not np.isfinite(risk_pct) or not 0 < risk_pct <= 5:
+            return "⚠️ ریسک هر معامله باید بیشتر از صفر و حداکثر ۵ درصد باشد."
+        if int(months) not in (1, 3, 6):
+            return "⚠️ بازه بک‌تست نامعتبر است."
         # از سقف داده منبع تجاوز نمی‌کنیم؛ پوشش واقعی را با timestamp بررسی می‌کنیم.
         df = fetch_ohlc(symbol, tf, MAX_DATA_LIMIT)
+        if len(df) < 250:
+            return f"⚠️ داده کافی نیست؛ فقط {len(df)} کندل دریافت شد. نتیجه‌ای محاسبه نشد."
         if not isinstance(df.index, pd.DatetimeIndex):
             return "⚠️ منبع داده timestamp معتبر ندارد؛ بک‌تست تقویمی قابل تأیید نیست."
+        df = drop_incomplete_last_candle(df, tf)
         end_time = df.index[-1]
         start_required = end_time - pd.DateOffset(months=months)
         actual_start = df.index[0]
@@ -520,9 +636,30 @@ def run_backtest(symbol, tf, months, strategy, user_id):
             return (f"⚠️ تاریخچه پیش‌نیاز کافی نیست. برای گرم‌شدن EMA100 و ساختار بازار حدود ۲۲۰ کندل قبل از شروع بازه لازم است؛ "
                     f"فقط {test_start_idx} کندل پیش‌نیاز در دسترس است.")
         settings = get_user_settings(user_id)
+        # دریافت تاریخچه مستقل 4H و 1H برای بازسازی MTF در هر نقطه بک‌تست؛
+        # استفاده از وضعیت فعلی بازار در گذشته باعث look-ahead می‌شد.
+        try:
+            mtf_4h = fetch_ohlc(symbol, "4h", MAX_DATA_LIMIT)
+            mtf_1h = fetch_ohlc(symbol, "1h", MAX_DATA_LIMIT)
+        except Exception as exc:
+            return f"⚠️ تاریخچه 4H/1H برای بک‌تست در دسترس نیست؛ نتیجه قابل اتکا تولید نمی‌شود: {exc}"
+        if not isinstance(mtf_4h.index, pd.DatetimeIndex) or not isinstance(mtf_1h.index, pd.DatetimeIndex):
+            return "⚠️ timestamp تاریخچه 4H/1H معتبر نیست؛ بک‌تست چندتایم‌فریمی متوقف شد."
+        # برای محاسبه EMA100 در اولین کندل دوره نیز باید حداقل 100 کندل بسته‌شده MTF موجود باشد.
+        earliest_4h = mtf_4h.index[0] + 100 * timeframe_delta("4h")
+        earliest_1h = mtf_1h.index[0] + 100 * timeframe_delta("1h")
+        if earliest_4h > start_required or earliest_1h > start_required:
+            return ("⚠️ تاریخچه 4H/1H برای پوشش کامل ابتدای بازه بک‌تست کافی نیست.\n"
+                    f"شروع درخواستی: {start_required}\n"
+                    f"اولین زمان قابل محاسبه MTF: {max(earliest_4h, earliest_1h)}\n"
+                    "برای جلوگیری از حذف پنهانی معاملات ابتدای بازه، نتیجه ناقص محاسبه نشد.")
         wins = losses = unresolved = ambiguous = 0
         total_r = 0.0
         trades = []
+        side_stats = {
+            "BUY": {"wins": 0, "losses": 0, "r": 0.0},
+            "SELL": {"wins": 0, "losses": 0, "r": 0.0},
+        }
         # هر سیگنال با پنجره آینده حداکثر 20 کندل ارزیابی می‌شود.
         i = max(220, test_start_idx)
         last_exit = -1
@@ -532,7 +669,12 @@ def run_backtest(symbol, tf, months, strategy, user_id):
                 continue
             hist = df.iloc[:i+1]
             try:
-                sd = analyze_dataframe(hist, symbol, tf, strategy, settings, mtf="UNAVAILABLE", drop_last=False)
+                signal_close_time = hist.index[-1] + timeframe_delta(tf)
+                mtf_at_signal = historical_mtf_context(mtf_4h, mtf_1h, signal_close_time)
+                if mtf_at_signal in ("UNAVAILABLE", "MIXED"):
+                    i += 1
+                    continue
+                sd = analyze_dataframe(hist, symbol, tf, strategy, settings, mtf=mtf_at_signal, drop_last=False)
             except Exception:
                 i += 1
                 continue
@@ -569,26 +711,57 @@ def run_backtest(symbol, tf, months, strategy, user_id):
                 if tp_hit:
                     outcome, exit_idx = "WIN", j
                     break
+            direction = sd["signal"]
             if outcome == "WIN":
                 wins += 1; total_r += 2.0
+                side_stats[direction]["wins"] += 1
+                side_stats[direction]["r"] += 2.0
             elif outcome == "LOSS":
                 losses += 1; total_r -= 1.0
+                side_stats[direction]["losses"] += 1
+                side_stats[direction]["r"] -= 1.0
             elif outcome == "AMBIGUOUS_SL_FIRST":
                 ambiguous += 1; losses += 1; total_r -= 1.0
+                side_stats[direction]["losses"] += 1
+                side_stats[direction]["r"] -= 1.0
             else:
                 unresolved += 1
-            trades.append((sd["asof"], outcome, sd["score"]))
+            trades.append((sd["asof"], outcome, sd["score"], direction))
             last_exit = exit_idx if exit_idx is not None else min(i+20, len(df)-1)
             i = last_exit + 1
         closed = wins + losses
         win_rate = wins / closed * 100 if closed else 0.0
+        # مدل سرمایه: ریسک درصدی از موجودی جاری؛ برد +2R و باخت -1R.
+        equity = float(initial_balance)
+        peak_equity = equity
+        max_dd_cash = 0.0
+        max_dd_pct = 0.0
+        for _, outcome, _, _ in trades:
+            if outcome not in ("WIN", "LOSS", "AMBIGUOUS_SL_FIRST"):
+                continue
+            risk_cash = equity * float(risk_pct) / 100.0
+            equity += risk_cash * (2.0 if outcome == "WIN" else -1.0)
+            peak_equity = max(peak_equity, equity)
+            dd_cash = peak_equity - equity
+            dd_pct = (dd_cash / peak_equity * 100.0) if peak_equity > 0 else 0.0
+            max_dd_cash = max(max_dd_cash, dd_cash)
+            max_dd_pct = max(max_dd_pct, dd_pct)
+        def side_line(label, stats):
+            n = stats["wins"] + stats["losses"]
+            wr = stats["wins"] / n * 100.0 if n else 0.0
+            return f"{label}: {n} معامله | برد {stats['wins']} | باخت {stats['losses']} | Win Rate {wr:.1f}% | {stats['r']:+.1f}R"
         return (f"🧪 گزارش بک‌تست {symbol} | {tf} | {months} ماه\n\n"
                 f"کندل‌های بررسی‌شده: {len(df)}\nمعاملات صادرشده: {len(trades)}\n"
                 f"معاملات بسته‌شده: {closed}\n✅ برد: {wins}\n❌ باخت: {losses}\n"
                 f"⚠️ برخورد هم‌زمان SL/TP (با فرض SL): {ambiguous}\n⏳ بدون نتیجه در افق ۲۰ کندل: {unresolved}\n"
                 f"📈 Win Rate معاملات بسته‌شده: {win_rate:.1f}%\n"
-                f"📐 بازده خالص: {total_r:.1f}R\n\n"
-                "توضیح: امتیاز ستاپ احتمال برد نیست. هزینه معامله، اسپرد، کمیسیون و لغزش قیمت در این نسخه لحاظ نشده‌اند؛ بنابراین نتیجه، بک‌تست اولیه است نه عملکرد تضمین‌شده.")
+                f"📐 بازده خالص: {total_r:+.1f}R\n\n"
+                f"📊 تفکیک جهت معاملات\n{side_line('🟦 BUY', side_stats['BUY'])}\n{side_line('🟥 SELL', side_stats['SELL'])}\n\n"
+                f"💼 گزارش سرمایه (ریسک مرکب)\nسرمایه اولیه: ${initial_balance:,.2f}\n"
+                f"ریسک هر معامله: {risk_pct:g}%\nسرمایه نهایی تخمینی: ${equity:,.2f}\n"
+                f"سود/زیان خالص: ${equity-initial_balance:+,.2f} ({(equity/initial_balance-1)*100:+.2f}%)\n"
+                f"حداکثر افت سرمایه: ${max_dd_cash:,.2f} ({max_dd_pct:.2f}%)\n\n"
+                "⚠️ محاسبه سرمایه بر پایه ریسک درصدی از موجودی جاری، برد +2R و باخت -1R است. اسپرد، کمیسیون، سوآپ، لغزش قیمت و تفاوت ارزش پیپ نمادها لحاظ نشده‌اند؛ نتیجه تخمینی است و تضمین عملکرد واقعی نیست.")
     except Exception as exc:
         log.exception("Backtest failed")
         return f"❌ خطا در بک‌تست: {exc}"
@@ -598,23 +771,52 @@ def run_backtest(symbol, tf, months, strategy, user_id):
 # Telegram message / menus
 # ============================================================
 def generate_message(sd):
-    digits = sd["digits"]
-    fmt = lambda x: f"{x:.{digits}f}" if x is not None else "---"
-    lines = [f"📊 تحلیل {sd['symbol']} | {sd['tf']} | {sd['strategy']}",
-             f"زمان کندل بسته‌شده: {sd['asof']}", f"روند تایم‌فریم: {sd['trend']}",
-             f"روند واقعی 4H: {sd['mtf']}", f"ساختار: {sd['bos']['type'] if sd['bos'] else 'بدون شکست معتبر'}",
-             f"ناحیه قیمت: {sd['pd_zone']}", f"امتیاز هم‌خوانی شواهد: {sd['score']}/100",
-             "⚠️ امتیاز، احتمال برد نیست.", "", "دلایل و شواهد:"]
-    lines.extend([f"• {r}" for r in sd["reasons"]] or ["• شواهد کافی وجود ندارد"])
-    lines += ["", f"سیگنال: {sd['signal']}"]
-    if sd["entry"] is not None:
-        lines += [f"Entry: {fmt(sd['entry'])}", f"SL: {fmt(sd['sl'])}",
-                  f"TP1 (2R): {fmt(sd['tp1'])}", f"TP2 (3R): {fmt(sd['tp2'])}", f"TP3 (4R): {fmt(sd['tp3'])}"]
-    return "\n".join(lines)
-
-
-def get_main_keyboard():
-    return ReplyKeyboardMarkup([[KeyboardButton("🏠 منوی اصلی")]], resize_keyboard=True, is_persistent=True)
+    """Legacy 10-point Telegram layout, backed by the current analysis engine."""
+    digits = sd.get("digits", 5)
+    fmt = lambda value: f"{value:.{digits}f}" if value is not None else "---"
+    entry, sl = sd.get("entry"), sd.get("sl")
+    score10 = min(10.0, max(0.0, float(sd.get("score", 0)) / 10.0))
+    signal = sd.get("signal", "WAIT")
+    direction = "BUY" if signal == "BUY" else "SELL" if signal == "SELL" else None
+    tps = [sd.get("tp1"), sd.get("tp2"), sd.get("tp3"), sd.get("tp4"), sd.get("tp5"), sd.get("tp6"), sd.get("tp7")]
+    if entry is not None and sl is not None and direction:
+        risk = abs(float(entry) - float(sl))
+        multipliers = [2, 3, 4, 5, 6, 7, 8]
+        for idx, mult in enumerate(multipliers):
+            tps[idx] = float(entry) + risk * mult if direction == "BUY" else float(entry) - risk * mult
+    else:
+        tps = [None] * 7
+    structure = sd.get("bos")
+    structure_text = structure.get("type", "بدون شکست معتبر") if isinstance(structure, dict) else "بدون شکست معتبر"
+    pd_zone = sd.get("pd_zone", "نامشخص")
+    trend = sd.get("trend", "نامشخص")
+    mtf = sd.get("mtf", "UNAVAILABLE")
+    mtf_fa = {"BULLISH": "BULLISH", "BEARISH": "BEARISH", "MIXED": "MIXED", "UNAVAILABLE": "نامشخص"}.get(mtf, str(mtf))
+    lines = [f"🏛 **تحلیل {sd.get('symbol', '?')} | {sd.get('tf', '?')}**",
+             f"⚙️ **استراتژی:** {sd.get('strategy', '?')}",
+             "━━━━━━━━━━━━━━━━━━━━━━",
+             f"💵 قیمت فعلی: `{fmt(sd.get('current_price', entry if entry is not None else 0))}`" if sd.get('current_price') is not None else f"💵 زمان کندل بسته‌شده: `{sd.get('asof', 'نامشخص')}`",
+             f"📈 روند {sd.get('tf', '?')}: {trend}",
+             f"🧭 روند 4h (MTF): {mtf_fa}",
+             f"🔹 ساختار: {structure_text}",
+             f"⚖️ ناحیه: {pd_zone}", "",
+             f"🧠 **امتیاز ستاپ:** `{score10:.1f} / 10`",
+             "📋 **دلایل ورود:**"]
+    lines.extend([f"  ✅ {reason}" for reason in sd.get("reasons", [])] or ["  • شواهد کافی وجود ندارد"])
+    sweep = sd.get("liquidity_sweep")
+    if sweep:
+        lines.append(f"  ✅ Sweep نقدینگی: {sweep.get('type', 'تأییدشده')}")
+    ob_fresh = sum(1 for z in sd.get("obs", []) if z.get("status") == "Fresh")
+    fvg_fresh = sum(1 for z in sd.get("fvgs", []) if z.get("status") == "Fresh")
+    lines.append(f"  • OB تازه: {ob_fresh} | FVG تازه: {fvg_fresh}")
+    lines += ["━━━━━━━━━━━━━━━━━━━━━━", f"🚦 **سیگنال:** {signal}"]
+    if entry is not None and sl is not None:
+        lines += [f"📍 Entry: `{fmt(entry)}`", f"🛑 SL: `{fmt(sl)}`",
+                  f"🎯 TP1: `{fmt(tps[0])}` | TP2: `{fmt(tps[1])}` | TP3: `{fmt(tps[2])}`",
+                  f"🎯 TP4: `{fmt(tps[3])}` | TP5: `{fmt(tps[4])}`",
+                  f"🎯 TP6: `{fmt(tps[5])}` | TP7: `{fmt(tps[6])}`"]
+    # خروجی به‌صورت متن ساده ارسال می‌شود؛ نشانه‌های Markdown نباید به‌صورت خام دیده شوند.
+    return "\n".join(lines).replace("**", "").replace("`", "")
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -622,6 +824,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [[InlineKeyboardButton("📊 تحلیل بازار", callback_data="menu_analyze")],
                 [InlineKeyboardButton("📂 ژورنال", callback_data="menu_journal"), InlineKeyboardButton("⚙️ تنظیمات", callback_data="menu_settings")],
                 [InlineKeyboardButton("🧪 بک‌تست", callback_data="menu_backtest"), InlineKeyboardButton("📅 تقویم اقتصادی", callback_data="menu_calendar")],
+                [InlineKeyboardButton("💼 ماشین‌حساب ریسک", callback_data="calc_risk")],
                 [InlineKeyboardButton("📚 راهنما", callback_data="menu_help")]]
     if update.message:
         await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
@@ -680,10 +883,20 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
 
     if data == "menu_main":
+        context.user_data.pop("bt_input_state", None)
+        context.user_data.pop("bt_params", None)
+        context.user_data.pop("bt_balance", None)
+        context.user_data.pop("calc_state", None)
+        context.user_data.pop("calc_balance", None)
+        context.user_data.pop("calc_risk_pct", None)
+        context.user_data.pop("calc_sl_pips", None)
         await start(update, context)
     elif data == "menu_analyze":
         await show_symbol_menu(q, "sym")
     elif data == "menu_backtest":
+        context.user_data.pop("bt_input_state", None)
+        context.user_data.pop("bt_params", None)
+        context.user_data.pop("bt_balance", None)
         await show_symbol_menu(q, "bt")
     elif data.startswith("sym_"):
         await show_timeframe_menu(q, data[4:])
@@ -725,9 +938,16 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(f"بازه بک‌تست {symbol} ({tf}):", reply_markup=InlineKeyboardMarkup(kb))
     elif data.startswith("btp_"):
         _, symbol, tf, months = data.split("_", 3)
-        await q.edit_message_text("در حال اجرای بک‌تست؛ لطفاً صبر کنید...")
-        report = await asyncio.to_thread(run_backtest, symbol, tf, int(months), "COMBINED", uid)
-        await q.message.reply_text(report, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت به بک‌تست", callback_data="menu_backtest")]]))
+        context.user_data["bt_params"] = {"symbol": symbol, "tf": tf, "months": int(months)}
+        context.user_data["bt_input_state"] = "balance"
+        await q.edit_message_text(
+            f"🧪 تنظیمات مالی بک‌تست {symbol} | {tf} | {months} ماه\n\n"
+            "سرمایه اولیه را به دلار وارد کنید (مثلاً 10000):",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("لغو", callback_data="menu_backtest")]])
+        )
+    elif data == "calc_risk":
+        context.user_data["calc_state"] = "balance"
+        await q.edit_message_text("💼 ماشین‌حساب مدیریت ریسک\n\nموجودی حساب را به دلار وارد کنید (مثلاً 1000):", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("لغو", callback_data="menu_main")]]))
     elif data == "menu_settings":
         await show_settings(q, uid)
     elif data == "tog_scan":
@@ -843,14 +1063,22 @@ async def auto_scanner_job(context: ContextTypes.DEFAULT_TYPE):
 
 async def live_tracker_job(context: ContextTypes.DEFAULT_TYPE):
     with db_connect() as conn:
-        trades = conn.execute("SELECT id,user_id,symbol,signal,entry,sl,tp1,tp2,tp3 FROM journal WHERE status='Pending' AND signal IN ('BUY','SELL')").fetchall()
+        trades = conn.execute("SELECT id,user_id,symbol,signal,entry,sl,tp1,tp2,tp3,date FROM journal WHERE status='Pending' AND signal IN ('BUY','SELL')").fetchall()
     for trade in trades:
-        jid, uid, symbol, signal, entry, sl, tp1, tp2, tp3 = trade
+        jid, uid, symbol, signal, entry, sl, tp1, tp2, tp3, created_at = trade
         try:
-            df = await asyncio.to_thread(fetch_ohlc, symbol, "1m", 3)
-            # کندل‌ها به ترتیب زمانی بررسی می‌شوند؛ برخورد دوطرفه در یک کندل مبهم و SL-first است.
+            df = await asyncio.to_thread(fetch_ohlc, symbol, "1m", MAX_DATA_LIMIT)
+            df = await asyncio.to_thread(drop_incomplete_last_candle, df, "1m")
+            # فقط کندل‌های بسته‌شده بعد از زمان ثبت سیگنال بررسی می‌شوند؛ دو کندل آخر کافی نیست.
+            created_ts = pd.to_datetime(created_at, utc=True, errors="coerce")
+            if pd.isna(created_ts) or not isinstance(df.index, pd.DatetimeIndex):
+                continue
+            df = df.loc[df.index > created_ts]
+            if df.empty:
+                continue
+            # برخورد SL و TP در یک کندل مبهم است؛ فرض محافظه‌کارانه SL-first.
             status = None
-            for _, candle in df.iloc[-2:].iterrows():
+            for _, candle in df.iterrows():
                 if signal == "BUY":
                     sl_hit, tp_hit = candle["Low"] <= sl, candle["High"] >= tp1
                 else:
@@ -882,7 +1110,94 @@ async def daily_report_job(context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text
+    text = update.message.text.strip()
+    bt_state = context.user_data.get("bt_input_state")
+    if bt_state:
+        try:
+            value = float(text.replace("$", "").replace(",", "").replace("%", ""))
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError("عدد باید بزرگ‌تر از صفر باشد")
+            if bt_state == "balance":
+                if value < 10:
+                    await update.message.reply_text("سرمایه اولیه باید حداقل 10 دلار باشد. دوباره وارد کنید:")
+                    return
+                context.user_data["bt_balance"] = value
+                context.user_data["bt_input_state"] = "risk"
+                await update.message.reply_text("درصد ریسک هر معامله را وارد کنید (مثلاً 1 برای ۱٪، حداکثر 5٪):")
+                return
+            if bt_state == "risk":
+                if value > 5:
+                    await update.message.reply_text("برای این گزارش، ریسک هر معامله باید بین 0 تا 5 درصد باشد. دوباره وارد کنید:")
+                    return
+                params = context.user_data.get("bt_params")
+                if not params:
+                    context.user_data.pop("bt_input_state", None)
+                    await update.message.reply_text("تنظیمات بک‌تست پیدا نشد؛ از منوی بک‌تست دوباره شروع کنید.")
+                    return
+                balance = context.user_data["bt_balance"]
+                context.user_data.pop("bt_input_state", None)
+                context.user_data.pop("bt_balance", None)
+                context.user_data.pop("bt_params", None)
+                await update.message.reply_text("در حال اجرای بک‌تست و محاسبه گزارش مالی؛ لطفاً صبر کنید...")
+                report = await asyncio.to_thread(
+                    run_backtest, params["symbol"], params["tf"], params["months"],
+                    "COMBINED", update.effective_user.id, balance, value
+                )
+                await update.message.reply_text(report, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت به بک‌تست", callback_data="menu_backtest")]]))
+                return
+        except (ValueError, TypeError):
+            await update.message.reply_text("لطفاً عدد معتبر و بزرگ‌تر از صفر وارد کنید.")
+            return
+    calc_state = context.user_data.get("calc_state")
+    if calc_state:
+        try:
+            value = float(text.replace("$", "").replace(",", "").replace("%", ""))
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError("عدد باید بزرگ‌تر از صفر باشد")
+            if calc_state == "balance":
+                context.user_data["calc_balance"] = value
+                context.user_data["calc_state"] = "risk"
+                await update.message.reply_text("درصد ریسک هر معامله را وارد کنید (مثلاً 1 برای ۱٪):")
+                return
+            if calc_state == "risk":
+                if value > 10:
+                    await update.message.reply_text("برای کنترل ریسک، درصد را بین 0 تا 10 وارد کنید.")
+                    return
+                context.user_data["calc_risk_pct"] = value
+                context.user_data["calc_state"] = "sl"
+                await update.message.reply_text("حد ضرر را به پیپ وارد کنید (مثلاً 20):")
+                return
+            if calc_state == "sl":
+                context.user_data["calc_sl_pips"] = value
+                context.user_data["calc_state"] = "rr"
+                await update.message.reply_text("نسبت ریسک به بازده (RR) را وارد کنید؛ مثلاً 2 برای نسبت 1:2:")
+                return
+            if calc_state == "rr":
+                if value > 20:
+                    await update.message.reply_text("RR باید بیشتر از صفر و حداکثر 20 باشد. دوباره وارد کنید:")
+                    return
+                balance = context.user_data["calc_balance"]
+                risk_pct = context.user_data["calc_risk_pct"]
+                sl_pips = context.user_data["calc_sl_pips"]
+                risk_cash = balance * risk_pct / 100.0
+                # Approximation for standard major FX pairs only; broker contract specs are required for other symbols.
+                pip_value_per_lot = 10.0
+                lot = risk_cash / (sl_pips * pip_value_per_lot)
+                potential_profit = risk_cash * value
+                for key in ("calc_state", "calc_balance", "calc_risk_pct", "calc_sl_pips"):
+                    context.user_data.pop(key, None)
+                msg = ("🧮 نتیجه ماشین‌حساب ریسک\n\n"
+                       f"💵 سرمایه: ${balance:,.2f}\n⚠️ ریسک: {risk_pct:g}% (${risk_cash:,.2f})\n"
+                       f"🛑 حد ضرر: {sl_pips:g} پیپ\n🎯 نسبت RR: 1:{value:g}\n"
+                       f"📊 حجم تقریبی: {lot:.2f} لات\n"
+                       f"❌ زیان احتمالی در SL: ${risk_cash:,.2f}\n"
+                       f"✅ سود احتمالی در TP: ${potential_profit:,.2f}\n\n"
+                       "⚠️ حجم بر اساس ارزش تقریبی ۱۰ دلار برای هر پیپ در یک لات استاندارد جفت‌ارزهای اصلی است. برای XAUUSD و نمادهای دیگر، ارزش پیپ و اندازه قرارداد بروکر باید جداگانه تنظیم شود. اسپرد و کمیسیون نیز لحاظ نشده‌اند.")
+                await update.message.reply_text(msg, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت به منو", callback_data="menu_main")]]))
+                return
+        except (ValueError, TypeError):
+            await update.message.reply_text("لطفاً یک عدد معتبر و بزرگ‌تر از صفر وارد کنید.")
+            return
     if text == "🏠 منوی اصلی":
         await start(update, context)
         return
