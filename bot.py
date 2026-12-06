@@ -176,69 +176,30 @@ def find_swings(df, left=3, right=3):
     return highs, lows
 
 
-def _structure_events(df, left=3, right=3):
-    """Return confirmed swing-break events without using pivots before right-side confirmation."""
-    highs, lows = find_swings(df, left, right)
-    high_by_confirm = {}
-    low_by_confirm = {}
-    for idx, price in highs:
-        high_by_confirm.setdefault(idx + right, []).append((idx, price))
-    for idx, price in lows:
-        low_by_confirm.setdefault(idx + right, []).append((idx, price))
-
-    active_high = active_low = None
-    broken_high_idx = broken_low_idx = None
-    last_direction = None
-    events = []
-    for i in range(1, len(df)):
-        for pivot in high_by_confirm.get(i, []):
-            active_high = pivot
-        for pivot in low_by_confirm.get(i, []):
-            active_low = pivot
-        previous_close = float(df["Close"].iloc[i - 1])
-        close = float(df["Close"].iloc[i])
-        bullish = (active_high is not None and active_high[0] != broken_high_idx
-                   and previous_close <= active_high[1] and close > active_high[1])
-        bearish = (active_low is not None and active_low[0] != broken_low_idx
-                   and previous_close >= active_low[1] and close < active_low[1])
-        # If one candle closes through both opposing swing levels, direction is ambiguous.
-        if bullish == bearish:
-            continue
-        direction = "BULLISH" if bullish else "BEARISH"
-        pivot = active_high if bullish else active_low
-        if bullish:
-            broken_high_idx = pivot[0]
-        else:
-            broken_low_idx = pivot[0]
-        event_type = "CHoCH" if last_direction and direction != last_direction else "BOS"
-        events.append({"idx": i, "direction": direction, "type": event_type,
-                       "level": float(pivot[1]),
-                       "color": "#2563eb" if bullish else "#6b7280"})
-        last_direction = direction
-    return events, active_high, active_low
-
-
 def detect_structure(df):
-    """Classify the latest confirmed close-break as BOS or CHoCH."""
-    if len(df) < 12:
+    """Detect a fresh, candle-close break; do not repeat BOS while price remains beyond a swing."""
+    highs, lows = find_swings(df)
+    if len(df) < 2:
         return "RANGING", None, None, None
-    events, swing_high, swing_low = _structure_events(df)
-    latest = events[-1] if events and events[-1]["idx"] == len(df) - 1 else None
-    if latest is None:
-        return "RANGING", None, swing_high, swing_low
-    return latest["direction"], {k: v for k, v in latest.items() if k != "idx"}, swing_high, swing_low
+    last = df.iloc[-1]
+    previous = df.iloc[-2]
+    # Exclude pivots that have not had their full right-side confirmation window.
+    prior_highs = [(i, p) for i, p in highs if i < len(df) - 4]
+    prior_lows = [(i, p) for i, p in lows if i < len(df) - 4]
+    sh = prior_highs[-1] if prior_highs else None
+    sl = prior_lows[-1] if prior_lows else None
+    # A BOS is an event (cross from one side to the other), not a permanent state.
+    if sh and previous["Close"] <= sh[1] and last["Close"] > sh[1]:
+        return "BULLISH", {"type": "BOS", "level": sh[1], "color": "#2563eb"}, sh, sl
+    if sl and previous["Close"] >= sl[1] and last["Close"] < sl[1]:
+        return "BEARISH", {"type": "BOS", "level": sl[1], "color": "#6b7280"}, sh, sl
+    return "RANGING", None, sh, sl
 
 
 def detect_order_blocks(df, lookback=LOOKBACK_ZONES, max_zones=8):
-    """Detect OBs only when the displacement candle also breaks confirmed structure."""
     obs = []
     start = max(3, len(df) - lookback)
-    structure_events, _, _ = _structure_events(df)
-    break_events = {event["idx"]: event for event in structure_events}
     for impulse_idx in range(start, len(df)):
-        event = break_events.get(impulse_idx)
-        if event is None:
-            continue
         candle = df.iloc[impulse_idx]
         atr = candle["ATR"]
         if not np.isfinite(atr) or atr <= 0:
@@ -246,10 +207,7 @@ def detect_order_blocks(df, lookback=LOOKBACK_ZONES, max_zones=8):
         body = abs(candle["Close"] - candle["Open"])
         if body < 1.2 * atr:
             continue
-        direction = "Bullish" if event["direction"] == "BULLISH" else "Bearish"
-        candle_direction = "Bullish" if candle["Close"] > candle["Open"] else "Bearish"
-        if direction != candle_direction:
-            continue
+        direction = "Bullish" if candle["Close"] > candle["Open"] else "Bearish"
         # آخرین کندل مخالف در سه کندل قبل از حرکت پرقدرت
         source_idx = None
         for j in range(impulse_idx - 1, max(impulse_idx - 4, -1), -1):
@@ -320,65 +278,19 @@ def detect_liquidity_sweep(df, levels):
     return None
 
 
-def drop_incomplete_last_candle(df, interval, now=None):
-    """Drop the newest bar only when its timestamp proves it is still forming.
-
-    Biquote timestamps are treated as candle-open times. If timestamps are absent,
-    callers must not silently pretend the final bar is closed.
-    """
-    if not isinstance(df.index, pd.DatetimeIndex) or len(df) == 0:
-        raise ValueError("برای تأیید بسته‌شدن کندل، timestamp معتبر از منبع داده لازم است")
-    delta = timeframe_delta(interval)
-    now = now or pd.Timestamp.now(tz="UTC")
-    last_time = df.index[-1]
-    if last_time.tzinfo is None:
-        last_time = last_time.tz_localize("UTC")
-    else:
-        last_time = last_time.tz_convert("UTC")
-    if last_time + delta > now:
-        closed = df.iloc[:-1].copy()
-        if len(closed) < 60:
-            raise ValueError("پس از حذف کندل در حال تشکیل، داده بسته‌شده کافی نیست")
-        return closed
-    return df.copy()
-
-
 def get_mtf_context(symbol):
-    """Require 4H and 1H EMA50/EMA100 agreement; never infer missing context."""
-    directions = {}
-    for tf, limit in (("4h", 350), ("1h", 500)):
-        try:
-            raw = fetch_ohlc(symbol, tf, limit)
-            higher = add_indicators(drop_incomplete_last_candle(raw, tf))
-            higher["EMA100"] = higher["Close"].ewm(span=100, adjust=False).mean()
-            last = higher.iloc[-1]
-            directions[tf] = ("BULLISH" if last["EMA50"] > last["EMA100"]
-                              else "BEARISH" if last["EMA50"] < last["EMA100"] else "NEUTRAL")
-        except Exception as exc:
-            log.warning("%s MTF unavailable for %s: %s", tf, symbol, exc)
-            return "UNAVAILABLE"
-    if directions["4h"] == directions["1h"] and directions["4h"] in ("BULLISH", "BEARISH"):
-        return directions["4h"]
-    return "MIXED"
-
-
-def historical_mtf_context(ohlc_4h, ohlc_1h, signal_close_time):
-    """Return 4H/1H direction using only candles fully closed by signal_close_time."""
-    directions = []
-    for frame, tf in ((ohlc_4h, "4h"), (ohlc_1h, "1h")):
-        if not isinstance(frame.index, pd.DatetimeIndex):
-            return "UNAVAILABLE"
-        close_times = frame.index + timeframe_delta(tf)
-        available = frame.loc[close_times <= signal_close_time]
-        if len(available) < 100:
-            return "UNAVAILABLE"
-        close = available["Close"]
-        ema50 = close.ewm(span=50, adjust=False).mean().iloc[-1]
-        ema100 = close.ewm(span=100, adjust=False).mean().iloc[-1]
-        directions.append("BULLISH" if ema50 > ema100 else "BEARISH" if ema50 < ema100 else "NEUTRAL")
-    if directions[0] == directions[1] and directions[0] in ("BULLISH", "BEARISH"):
-        return directions[0]
-    return "MIXED"
+    try:
+        higher = add_indicators(fetch_ohlc(symbol, "4h", 350))
+        # Biquote's H4 rolling history is about 180 bars; EMA200 would be under-sampled.
+        higher["EMA100"] = higher["Close"].ewm(span=100, adjust=False).mean()
+        last = higher.iloc[-1]
+        if last["EMA50"] > last["EMA100"]:
+            return "BULLISH"
+        if last["EMA50"] < last["EMA100"]:
+            return "BEARISH"
+    except Exception as exc:
+        log.warning("MTF unavailable for %s: %s", symbol, exc)
+    return "UNAVAILABLE"
 
 
 def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE", drop_last=False):
@@ -454,26 +366,13 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
     else:  # COMBINED
         zone_confirmation = has_ob or has_fvg
     # شروط اجباری؛ امتیاز بالا به‌تنهایی سیگنال نمی‌سازد.
-    # همه روش‌ها برای ورود به هم‌جهتی 4H و 1H نیاز دارند.
-    mtf_aligned = mtf == direction
+    # در PROP هم‌جهتی 4H اجباری است؛ در سایر روش‌ها 4H مخالف، ورود را مسدود می‌کند.
+    mtf_not_opposed = mtf not in ("BULLISH", "BEARISH") or mtf == direction
+    mtf_required = strategy != "PROP" or mtf == direction
     direction_confirmed = direction is not None and trend == direction
     momentum_confirmed = body >= 0.8 * atr
-    # سیگنال فقط با توافق واقعی 4H و 1H صادر می‌شود؛ MIXED/UNAVAILABLE مسدود است.
-    def distance_to_nearest_zone(zones):
-        return min((max(lo - price, 0.0, price - hi) for lo, hi in zones), default=float("inf"))
-
-    ob_distance = distance_to_nearest_zone([z["zone"] for z in aligned_obs])
-    fvg_distance = distance_to_nearest_zone([z["zone"] for z in aligned_fvgs])
-    if strategy == "SMC":
-        late_entry_ok = ob_distance <= 2.5 * atr
-    elif strategy == "ICT":
-        late_entry_ok = fvg_distance <= 2.5 * atr
-    elif strategy == "PROP":
-        late_entry_ok = max(ob_distance, fvg_distance) <= 2.5 * atr
-    else:
-        late_entry_ok = min(ob_distance, fvg_distance) <= 2.5 * atr
     mandatory = bool(direction_confirmed and momentum_confirmed and zone_confirmation
-                     and mtf_aligned and late_entry_ok)
+                     and mtf_not_opposed and mtf_required)
     if mandatory and score >= 65:
         entry = price
         risk = float(settings.get("atr_mult", 1.5)) * atr
@@ -500,8 +399,6 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
             elif strategy == "PROP": reasons.append("برای PROP، OB و FVG و Sweep و هم‌جهتی 4H هم‌زمان تأیید نشده‌اند")
             else: reasons.append("OB یا FVG معتبر هم‌جهت برای تأیید ورود وجود ندارد")
         if body < 0.8 * atr: reasons.append("قدرت کندل تأیید برای ورود کافی نیست")
-        if not mtf_aligned: reasons.append("هم‌جهتی هم‌زمان 4H و 1H تأیید نشد یا داده آن‌ها در دسترس نیست")
-        if not late_entry_ok: reasons.append("قیمت بیش از ۲.۵ ATR از نزدیک‌ترین زون هم‌جهت فاصله گرفته؛ ورود دیرهنگام مسدود شد")
         if score < 65: reasons.append("امتیاز هم‌خوانی به حداقل ۶۵ نرسیده است")
 
     digits = 2 if "XAU" in symbol else (3 if "JPY" in symbol else 5)
@@ -518,10 +415,9 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
 def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=0):
     try:
         settings = get_user_settings(user_id) if user_id else {"atr_mult": 1.5, "rr_ratio": 2.0, "dxy_filter": 0}
-        raw_df = fetch_ohlc(symbol, interval, 600)
-        df = drop_incomplete_last_candle(raw_df, interval)
+        df = fetch_ohlc(symbol, interval, 600)
         mtf = get_mtf_context(symbol)
-        sd = analyze_dataframe(df, symbol, interval, strategy, settings, mtf, drop_last=False)
+        sd = analyze_dataframe(df, symbol, interval, strategy, settings, mtf)
         return df, sd, None
     except Exception as exc:
         log.exception("Analysis failed")
@@ -610,7 +506,6 @@ def run_backtest(symbol, tf, months, strategy, user_id):
         df = fetch_ohlc(symbol, tf, MAX_DATA_LIMIT)
         if not isinstance(df.index, pd.DatetimeIndex):
             return "⚠️ منبع داده timestamp معتبر ندارد؛ بک‌تست تقویمی قابل تأیید نیست."
-        df = drop_incomplete_last_candle(df, tf)
         end_time = df.index[-1]
         start_required = end_time - pd.DateOffset(months=months)
         actual_start = df.index[0]
@@ -625,15 +520,6 @@ def run_backtest(symbol, tf, months, strategy, user_id):
             return (f"⚠️ تاریخچه پیش‌نیاز کافی نیست. برای گرم‌شدن EMA100 و ساختار بازار حدود ۲۲۰ کندل قبل از شروع بازه لازم است؛ "
                     f"فقط {test_start_idx} کندل پیش‌نیاز در دسترس است.")
         settings = get_user_settings(user_id)
-        # دریافت تاریخچه مستقل 4H و 1H برای بازسازی MTF در هر نقطه بک‌تست؛
-        # استفاده از وضعیت فعلی بازار در گذشته باعث look-ahead می‌شد.
-        try:
-            mtf_4h = fetch_ohlc(symbol, "4h", MAX_DATA_LIMIT)
-            mtf_1h = fetch_ohlc(symbol, "1h", MAX_DATA_LIMIT)
-        except Exception as exc:
-            return f"⚠️ تاریخچه 4H/1H برای بک‌تست در دسترس نیست؛ نتیجه قابل اتکا تولید نمی‌شود: {exc}"
-        if not isinstance(mtf_4h.index, pd.DatetimeIndex) or not isinstance(mtf_1h.index, pd.DatetimeIndex):
-            return "⚠️ timestamp تاریخچه 4H/1H معتبر نیست؛ بک‌تست چندتایم‌فریمی متوقف شد."
         wins = losses = unresolved = ambiguous = 0
         total_r = 0.0
         trades = []
@@ -646,12 +532,7 @@ def run_backtest(symbol, tf, months, strategy, user_id):
                 continue
             hist = df.iloc[:i+1]
             try:
-                signal_close_time = hist.index[-1] + timeframe_delta(tf)
-                mtf_at_signal = historical_mtf_context(mtf_4h, mtf_1h, signal_close_time)
-                if mtf_at_signal in ("UNAVAILABLE", "MIXED"):
-                    i += 1
-                    continue
-                sd = analyze_dataframe(hist, symbol, tf, strategy, settings, mtf=mtf_at_signal, drop_last=False)
+                sd = analyze_dataframe(hist, symbol, tf, strategy, settings, mtf="UNAVAILABLE", drop_last=False)
             except Exception:
                 i += 1
                 continue
@@ -721,7 +602,7 @@ def generate_message(sd):
     fmt = lambda x: f"{x:.{digits}f}" if x is not None else "---"
     lines = [f"📊 تحلیل {sd['symbol']} | {sd['tf']} | {sd['strategy']}",
              f"زمان کندل بسته‌شده: {sd['asof']}", f"روند تایم‌فریم: {sd['trend']}",
-             f"هم‌جهتی تایم‌فریم‌های 4H و 1H: {sd['mtf']}", f"ساختار: {sd['bos']['type'] if sd['bos'] else 'بدون شکست تازه معتبر'}",
+             f"روند واقعی 4H: {sd['mtf']}", f"ساختار: {sd['bos']['type'] if sd['bos'] else 'بدون شکست معتبر'}",
              f"ناحیه قیمت: {sd['pd_zone']}", f"امتیاز هم‌خوانی شواهد: {sd['score']}/100",
              "⚠️ امتیاز، احتمال برد نیست.", "", "دلایل و شواهد:"]
     lines.extend([f"• {r}" for r in sd["reasons"]] or ["• شواهد کافی وجود ندارد"])
@@ -962,22 +843,14 @@ async def auto_scanner_job(context: ContextTypes.DEFAULT_TYPE):
 
 async def live_tracker_job(context: ContextTypes.DEFAULT_TYPE):
     with db_connect() as conn:
-        trades = conn.execute("SELECT id,user_id,symbol,signal,entry,sl,tp1,tp2,tp3,date FROM journal WHERE status='Pending' AND signal IN ('BUY','SELL')").fetchall()
+        trades = conn.execute("SELECT id,user_id,symbol,signal,entry,sl,tp1,tp2,tp3 FROM journal WHERE status='Pending' AND signal IN ('BUY','SELL')").fetchall()
     for trade in trades:
-        jid, uid, symbol, signal, entry, sl, tp1, tp2, tp3, created_at = trade
+        jid, uid, symbol, signal, entry, sl, tp1, tp2, tp3 = trade
         try:
-            df = await asyncio.to_thread(fetch_ohlc, symbol, "1m", MAX_DATA_LIMIT)
-            df = await asyncio.to_thread(drop_incomplete_last_candle, df, "1m")
-            # فقط کندل‌های بسته‌شده بعد از زمان ثبت سیگنال بررسی می‌شوند؛ دو کندل آخر کافی نیست.
-            created_ts = pd.to_datetime(created_at, utc=True, errors="coerce")
-            if pd.isna(created_ts) or not isinstance(df.index, pd.DatetimeIndex):
-                continue
-            df = df.loc[df.index > created_ts]
-            if df.empty:
-                continue
-            # برخورد SL و TP در یک کندل مبهم است؛ فرض محافظه‌کارانه SL-first.
+            df = await asyncio.to_thread(fetch_ohlc, symbol, "1m", 3)
+            # کندل‌ها به ترتیب زمانی بررسی می‌شوند؛ برخورد دوطرفه در یک کندل مبهم و SL-first است.
             status = None
-            for _, candle in df.iterrows():
+            for _, candle in df.iloc[-2:].iterrows():
                 if signal == "BUY":
                     sl_hit, tp_hit = candle["Low"] <= sl, candle["High"] >= tp1
                 else:
