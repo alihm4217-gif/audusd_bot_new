@@ -7,3 +7,4 @@ matplotlib
 requests
 pytz
 six
+dukascopy-python==7.0.0
