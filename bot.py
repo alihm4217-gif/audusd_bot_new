@@ -1,3 +1,19 @@
+باشه، کل فایل bot.py رو کامل با همه اصلاحات برات می‌دم. فقط کپی کن، جایگزین کن، Push کن.
+
+---
+
+📋 دستورالعمل
+
+1. بک‌آپ از bot.py فعلی بگیر
+2. کل فایل رو پاک کن
+3. کد زیر رو کامل پیست کن
+4. Push کن
+
+---
+
+کد کامل
+
+```python
 import os
 import io
 import sqlite3
@@ -79,7 +95,7 @@ def get_economic_calendar():
         return f"⚠️ خطا در دریافت تقویم: {str(e)}"
 
 # ==========================================
-# بخش ۳: موتور تحلیل (زنده) — نسخه اصلاح‌شده
+# بخش ۳: موتور تحلیل (زنده)
 # ==========================================
 def _find_swings(df, lookback=5):
     highs = df['High'].values
@@ -91,7 +107,6 @@ def _find_swings(df, lookback=5):
         if lows[i] == min(lows[i-lookback:i+lookback+1]):
             swing_lows.append((i, lows[i]))
     return swing_highs, swing_lows
-
 
 def _detect_structure(df, atr):
     swing_highs, swing_lows = _find_swings(df, lookback=5)
@@ -114,7 +129,6 @@ def _detect_structure(df, atr):
         return "CHOCH BEARISH", {"type": "CHoCH", "level": prev_sl, "color": "#FF6D00"}, None, prev_sl
 
     return "RANGING", None, last_sh, last_sl
-
 
 def _detect_obs(df, atr):
     obs = []
@@ -152,7 +166,6 @@ def _detect_obs(df, atr):
     obs = sorted(obs, key=lambda x: x['status'] != "Fresh")[:3]
     return obs
 
-
 def _detect_fvgs(df, atr, min_size_ratio=0.3):
     fvgs = []
     for i in range(len(df) - 2, max(len(df) - 200, 2), -1):
@@ -188,7 +201,6 @@ def _detect_fvgs(df, atr, min_size_ratio=0.3):
     fvgs = sorted(fvgs, key=lambda x: x['status'] != "Fresh")[:3]
     return fvgs
 
-
 def _detect_eq_levels(df, atr, lookback=80, tolerance_ratio=0.2):
     eq_levels = []
     tol = atr * tolerance_ratio
@@ -222,7 +234,6 @@ def _detect_eq_levels(df, atr, lookback=80, tolerance_ratio=0.2):
             break
 
     return eq_levels[:4]
-
 
 def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=0):
     try:
@@ -419,9 +430,8 @@ def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=
     except Exception as e:
         return None, None, str(e)
 
-
 # ==========================================
-# بخش ۴: رسم چارت (نسخه پایدار)
+# بخش ۴: رسم چارت
 # ==========================================
 def generate_chart(df, sd):
     try:
@@ -573,7 +583,6 @@ def generate_chart(df, sd):
             pass
         return None
 
-
 def generate_trade_chart(df, trade):
     try:
         idx = trade['idx']
@@ -612,7 +621,7 @@ def generate_trade_chart(df, trade):
         return None
 
 # ==========================================
-# بخش ۵: بک‌تست
+# بخش ۵: بک‌تست (نسخه اصلاح‌شده)
 # ==========================================
 def calc_pips_signed(symbol, entry, exit_price, signal):
     multiplier = 1
@@ -624,6 +633,7 @@ def calc_pips_signed(symbol, entry, exit_price, signal):
         return (exit_price - entry) * multiplier
     else:
         return (entry - exit_price) * multiplier
+
 def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
     try:
         days = 90 if months == 3 else 30
@@ -691,7 +701,7 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         MAX_TRADE_DURATION = 50
 
         debug = {"sweeps": 0, "bos": 0, "ob_found": 0, "ob_missed": 0,
-                 "entries": 0, "invalidated": 0, "no_retrace": 0}
+                 "entries": 0, "invalidated": 0}
 
         i = 50
         while i < len(df) - 5:
@@ -738,49 +748,50 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                             sweep_dir = "BEARISH"
                             sweep_high_level = df['High'].iloc[i]
                             debug["sweeps"] += 1
-                            elif state == 1:
-    if sweep_dir == "BULLISH":
-        if close < sweep_low_level - (atr * 0.3):
-            state = 0
-            sweep_dir = None
-            debug["invalidated"] += 1
-        else:
-            pre_sweep_high = df['High'].iloc[max(0, i-15):i-1].max() if i > 1 else 0
-            if close > pre_sweep_high:
-                state = 2
-                debug["bos"] += 1
-                ob_zone = None
-                for k in range(i-1, max(i-15, 0), -1):
-                    if df['Close'].iloc[k] < df['Open'].iloc[k]:
-                        ob_zone = (df['Low'].iloc[k], df['High'].iloc[k])
-                        break
-                if ob_zone is None:
-                    state = 0
-                    sweep_dir = None
-                    debug["ob_missed"] += 1
-                else:
-                    debug["ob_found"] += 1
-    elif sweep_dir == "BEARISH":
-        if close > sweep_high_level + (atr * 0.3):
-            state = 0
-            sweep_dir = None
-            debug["invalidated"] += 1
-        else:
-            pre_sweep_low = df['Low'].iloc[max(0, i-15):i-1].min() if i > 1 else 999999
-            if close < pre_sweep_low:
-                state = 2
-                debug["bos"] += 1
-                ob_zone = None
-                for k in range(i-1, max(i-15, 0), -1):
-                    if df['Close'].iloc[k] > df['Open'].iloc[k]:
-                        ob_zone = (df['Low'].iloc[k], df['High'].iloc[k])
-                        break
-                if ob_zone is None:
-                    state = 0
-                    sweep_dir = None
-                    debug["ob_missed"] += 1
-                else:
-                    debug["ob_found"] += 1
+
+            elif state == 1:
+                if sweep_dir == "BULLISH":
+                    if close < sweep_low_level - (atr * 0.3):
+                        state = 0
+                        sweep_dir = None
+                        debug["invalidated"] += 1
+                    else:
+                        pre_sweep_high = df['High'].iloc[max(0, i-15):i-1].max() if i > 1 else 0
+                        if close > pre_sweep_high:
+                            state = 2
+                            debug["bos"] += 1
+                            ob_zone = None
+                            for k in range(i-1, max(i-15, 0), -1):
+                                if df['Close'].iloc[k] < df['Open'].iloc[k]:
+                                    ob_zone = (df['Low'].iloc[k], df['High'].iloc[k])
+                                    break
+                            if ob_zone is None:
+                                state = 0
+                                sweep_dir = None
+                                debug["ob_missed"] += 1
+                            else:
+                                debug["ob_found"] += 1
+                elif sweep_dir == "BEARISH":
+                    if close > sweep_high_level + (atr * 0.3):
+                        state = 0
+                        sweep_dir = None
+                        debug["invalidated"] += 1
+                    else:
+                        pre_sweep_low = df['Low'].iloc[max(0, i-15):i-1].min() if i > 1 else 999999
+                        if close < pre_sweep_low:
+                            state = 2
+                            debug["bos"] += 1
+                            ob_zone = None
+                            for k in range(i-1, max(i-15, 0), -1):
+                                if df['Close'].iloc[k] > df['Open'].iloc[k]:
+                                    ob_zone = (df['Low'].iloc[k], df['High'].iloc[k])
+                                    break
+                            if ob_zone is None:
+                                state = 0
+                                sweep_dir = None
+                                debug["ob_missed"] += 1
+                            else:
+                                debug["ob_found"] += 1
 
             elif state == 2:
                 entry = None
@@ -937,8 +948,8 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
         import traceback
         print("Backtest Err:", e)
         print(traceback.format_exc())
-        return {"error": str(e)}      
-        
+        return {"error": str(e)}
+
 # ==========================================
 # بخش ۶: رابط کاربری
 # ==========================================
@@ -1527,3 +1538,30 @@ def main():
 
 if __name__ == "__main__":
     main()
+```
+
+---
+
+✅ کاری که بکن
+
+1. بک‌آپ از bot.py بگیر
+2. کل فایل رو پاک کن
+3. کد بالا رو کامل پیست کن
+4. Push کن به Railway
+5. صبر کن deploy بشه
+6. تست کن — بک‌تست COMBINED XAUUSD 15m 3 ماه
+7. خروجی رو بفرست
+
+---
+
+📊 انتظار
+
+اگه همه چیز درست باشه، باید ببینی:
+
+```
+Sweeps: 6 | Invalidated: 2
+BOS: 4 | OB found: 3 | OB missed: 1
+Entries: 1 یا بیشتر
+```
+
+اگه بازم صفر بود، بگو. اون موقع state == 2 رو هم اصلاح می‌کنم. 🚀
