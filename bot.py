@@ -533,19 +533,18 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
             if not sweep_dir:
                 i += 1; continue
             debug["sweeps"] += 1
+            # ✅ BOS آسون‌تر: از recent_high/recent_low استفاده کن
             bos_idx = None
             for j in range(i + 1, min(i + MAX_SETUP_WAIT + 1, len(df) - 2)):
                 j_close = df['Close'].iloc[j]; j_atr = df['ATR'].iloc[j]
                 if pd.isna(j_atr): continue
                 if sweep_dir == "BULLISH":
                     if j_close < sweep_level - (j_atr * 1.5): break
-                    pre_high = df['High'].iloc[max(0, j-15):j].max()
-                    if j_close > pre_high:
+                    if j_close > recent_high:
                         bos_idx = j; break
                 else:
                     if j_close > sweep_level + (j_atr * 1.5): break
-                    pre_low = df['Low'].iloc[max(0, j-15):j].min()
-                    if j_close < pre_low:
+                    if j_close < recent_low:
                         bos_idx = j; break
             if bos_idx is None:
                 i += 1; continue
@@ -561,23 +560,25 @@ def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
                         ob_zone = (df['Low'].iloc[k], df['High'].iloc[k]); break
             if ob_zone is None:
                 i = bos_idx + 1; continue
+            # ✅ ورود آسون‌تر: نفوذ به OB کافیه
             entry_idx = None
-            for m in range(bos_idx + 1, min(bos_idx + 21, len(df) - 2)):
-                m_close = df['Close'].iloc[m]; m_low = df['Low'].iloc[m]; m_high = df['High'].iloc[m]
+            for m in range(bos_idx + 1, min(bos_idx + 31, len(df) - 2)):
+                m_low = df['Low'].iloc[m]; m_high = df['High'].iloc[m]
                 if sweep_dir == "BULLISH":
-                    if m_low <= ob_zone[1] and m_close > ob_zone[0]:
+                    if m_low <= ob_zone[1]:
                         entry_idx = m; break
                 else:
-                    if m_high >= ob_zone[0] and m_close < ob_zone[1]:
+                    if m_high >= ob_zone[0]:
                         entry_idx = m; break
             if entry_idx is None:
                 i = bos_idx + 1; continue
             entry = df['Close'].iloc[entry_idx]
+            # ✅ SL واقعی‌تر برای طلا
             if sweep_dir == "BULLISH":
-                sl = ob_zone[0] - (0.2 if "XAU" in symbol else 0.0002)
+                sl = ob_zone[0] - (atr * 0.5)
                 risk = entry - sl; direction = "BUY"
             else:
-                sl = ob_zone[1] + (0.2 if "XAU" in symbol else 0.0002)
+                sl = ob_zone[1] + (atr * 0.5)
                 risk = sl - entry; direction = "SELL"
             if risk <= 0:
                 i = entry_idx + 1; continue
