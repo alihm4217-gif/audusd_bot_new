@@ -1,1160 +1,1039 @@
 import os
 import io
+import math
 import sqlite3
+import asyncio
+import logging
+from contextlib import contextmanager
+from datetime import datetime, time, timedelta, timezone
+
 import requests
 import numpy as np
 import pandas as pd
 import mplfinance as mpf
-import matplotlib
-matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
-from datetime import datetime, time, timedelta
 from biquote import Biquote
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
 
+# ============================================================
+# Configuration
+# ============================================================
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+DB_PATH = os.environ.get("BOT_DB_PATH", "bot_data.db")
+CHART_CANDLES = 150
+LOOKBACK_ZONES = 150
+MAX_DATA_LIMIT = 1000  # سقف رسمی endpoint کندل Biquote؛ تاریخچه آن rolling است.
+SYMBOLS = ["EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "XAUUSD"]
+TIMEFRAMES = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"]
+STRATEGIES = ["ICT", "SMC", "COMBINED", "PROP"]
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("trading-bot")
 bq = Biquote()
 
-# ==========================================
-# بخش ۱: دیتابیس
-# ==========================================
+
+# ============================================================
+# Database
+# ============================================================
+@contextmanager
+def db_connect():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def init_db():
-    conn = sqlite3.connect('bot_data.db', timeout=10)
-    c = conn.cursor()
-    c.execute('''CREATE TABLE IF NOT EXISTS journal 
-                 (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, date TEXT, symbol TEXT, tf TEXT, strategy TEXT, 
-                  signal TEXT, entry REAL, sl REAL, tp1 REAL, tp2 REAL, tp3 REAL, status TEXT, note TEXT, image_id TEXT)''')
-    c.execute('''CREATE TABLE IF NOT EXISTS users 
-                 (user_id INTEGER PRIMARY KEY, auto_scan INTEGER DEFAULT 0, scan_interval INTEGER DEFAULT 30, 
-                  scan_tf TEXT DEFAULT '15m', atr_mult REAL DEFAULT 1.5, rr_ratio REAL DEFAULT 3.0, dxy_filter INTEGER DEFAULT 1)''')
-    conn.commit()
-    conn.close()
+    with db_connect() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS journal (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, date TEXT,
+            symbol TEXT, tf TEXT, strategy TEXT, signal TEXT, entry REAL, sl REAL,
+            tp1 REAL, tp2 REAL, tp3 REAL, status TEXT, note TEXT, image_id TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY, auto_scan INTEGER DEFAULT 0,
+            scan_interval INTEGER DEFAULT 30, scan_tf TEXT DEFAULT '15m',
+            atr_mult REAL DEFAULT 1.5, rr_ratio REAL DEFAULT 2.0,
+            dxy_filter INTEGER DEFAULT 0)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS scan_state (
+            user_id INTEGER NOT NULL, symbol TEXT NOT NULL, tf TEXT NOT NULL,
+            signal_key TEXT NOT NULL, created_at TEXT NOT NULL,
+            PRIMARY KEY(user_id, symbol, tf))""")
+
 
 def get_user_settings(user_id):
-    conn = sqlite3.connect('bot_data.db', timeout=10)
-    c = conn.cursor()
-    c.execute("SELECT auto_scan, scan_interval, scan_tf, atr_mult, rr_ratio, dxy_filter FROM users WHERE user_id=?", (user_id,))
-    row = c.fetchone()
-    if not row:
-        c.execute("INSERT INTO users (user_id) VALUES (?)", (user_id,))
-        conn.commit()
-        row = (0, 30, '15m', 1.5, 3.0, 1)
-    conn.close()
-    return {"auto_scan": row[0], "scan_interval": row[1], "scan_tf": row[2], "atr_mult": row[3], "rr_ratio": row[4], "dxy_filter": row[5]}
+    with db_connect() as conn:
+        row = conn.execute("SELECT auto_scan, scan_interval, scan_tf, atr_mult, rr_ratio, dxy_filter FROM users WHERE user_id=?", (user_id,)).fetchone()
+        if row is None:
+            conn.execute("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (user_id,))
+            row = (0, 30, "15m", 1.5, 2.0, 0)
+    return dict(zip(["auto_scan", "scan_interval", "scan_tf", "atr_mult", "rr_ratio", "dxy_filter"], row))
+
 
 def update_user_setting(user_id, setting, value):
-    ALLOWED = {'auto_scan', 'scan_interval', 'scan_tf', 'atr_mult', 'rr_ratio', 'dxy_filter'}
-    if setting not in ALLOWED:
-        return
-    conn = sqlite3.connect('bot_data.db', timeout=10)
-    c = conn.cursor()
-    c.execute(f"UPDATE users SET {setting}=? WHERE user_id=?", (value, user_id))
-    conn.commit()
-    conn.close()
+    allowed = {"auto_scan", "scan_interval", "scan_tf", "atr_mult", "rr_ratio", "dxy_filter"}
+    if setting not in allowed:
+        raise ValueError("تنظیم نامعتبر است")
+    with db_connect() as conn:
+        conn.execute(f"UPDATE users SET {setting}=? WHERE user_id=?", (value, user_id))
 
-# ==========================================
-# بخش ۲: تقویم اقتصادی
-# ==========================================
-def get_economic_calendar():
-    try:
-        url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
-        headers = {'User-Agent': 'Mozilla/5.0'}
-        response = requests.get(url, headers=headers, timeout=10)
-        events = response.json()
-        today = datetime.now().strftime("%Y-%m-%d")
-        high_impact_today = [e for e in events if e.get('impact') == 'High' and e.get('date', '').startswith(today)]
-        if not high_impact_today:
-            return "📅 **تقویم اقتصادی امروز:**\n\n✅ خبر مهم و با تاثیرگذاری بالا برای امروز یافت نشد."
-        msg = "📅 **تقویم اقتصادی امروز:**\n\n"
-        for e in high_impact_today:
-            time_str = e.get('date', '').split('T')[1][:5] if 'T' in e.get('date', '') else 'نامشخص'
-            msg += f"🔴 **ساعت {time_str}** | {e.get('country')}\n📌 {e.get('title')}\n💵 ارز: {e.get('currency')}\n➖➖➖➖➖➖\n"
-        msg += "⚠️ **توصیه:** ۳۰ دقیقه قبل و بعد از این اخبار وارد معامله نشوید."
-        return msg
-    except Exception as e:
-        return f"⚠️ خطا در دریافت تقویم: {str(e)}"
 
-# ==========================================
-# بخش ۳: موتور تحلیل
-# ==========================================
-def _find_swings(df, lookback=5):
-    highs = df['High'].values
-    lows = df['Low'].values
-    swing_highs, swing_lows = [], []
-    for i in range(lookback, len(df) - lookback):
-        if highs[i] == max(highs[i-lookback:i+lookback+1]):
-            swing_highs.append((i, highs[i]))
-        if lows[i] == min(lows[i-lookback:i+lookback+1]):
-            swing_lows.append((i, lows[i]))
-    return swing_highs, swing_lows
+# ============================================================
+# Market data normalization / validation
+# ============================================================
+def fetch_ohlc(symbol, interval, limit=MAX_DATA_LIMIT):
+    raw = bq.ohlc(symbol, interval=interval, limit=limit)
+    if raw is None:
+        raise ValueError(f"منبع داده برای {symbol} داده‌ای برنگرداند")
+    if isinstance(raw, pd.DataFrame):
+        df = raw.copy()
+    else:
+        if isinstance(raw, dict):
+            # پاسخ SDK یا envelope مستقیم REST
+            raw = raw.get("bars", raw.get("data", raw.get("candles", raw)))
+        df = pd.DataFrame(raw)
+    if df.empty:
+        raise ValueError(f"داده {symbol} در تایم‌فریم {interval} خالی است")
 
-def _detect_structure(df, atr):
-    swing_highs, swing_lows = _find_swings(df, lookback=5)
-    if len(swing_highs) < 2 or len(swing_lows) < 2:
+    df.columns = [str(c).strip().lower() for c in df.columns]
+    if "isopen" in df.columns:
+        open_mask = df["isopen"].astype(str).str.strip().str.lower().isin(["true", "1", "yes"])
+        df = df.loc[~open_mask].copy()
+    aliases = {"opentime": "time", "timestamp": "time", "datetime": "time", "vol": "volume", "tickvolume": "volume"}
+    df.rename(columns={k: v for k, v in aliases.items() if k in df.columns and v not in df.columns}, inplace=True)
+    required = ["open", "high", "low", "close"]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError(f"ساختار داده Biquote نامعتبر است؛ ستون‌های مفقود: {', '.join(missing)}")
+    for col in required + (["volume"] if "volume" in df.columns else []):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df.dropna(subset=required, inplace=True)
+
+    if "time" in df.columns:
+        df["time"] = pd.to_datetime(df["time"], errors="coerce", utc=True)
+        df.dropna(subset=["time"], inplace=True)
+        df.sort_values("time", inplace=True)
+        df.set_index("time", inplace=True)
+    else:
+        df.sort_index(inplace=True)
+    df = df[~df.index.duplicated(keep="last")]
+    df.rename(columns={"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"}, inplace=True)
+    if "Volume" not in df.columns:
+        df["Volume"] = 0.0
+    df = df[["Open", "High", "Low", "Close", "Volume"]].astype(float)
+    if len(df) < 60:
+        raise ValueError(f"داده کافی نیست: فقط {len(df)} کندل دریافت شد")
+    if not np.isfinite(df[["Open", "High", "Low", "Close"]].to_numpy()).all():
+        raise ValueError("داده قیمت دارای مقدار نامعتبر است")
+    return df
+
+
+def add_indicators(df):
+    out = df.copy()
+    prev_close = out["Close"].shift(1)
+    tr = pd.concat([(out["High"] - out["Low"]), (out["High"] - prev_close).abs(), (out["Low"] - prev_close).abs()], axis=1).max(axis=1)
+    out["ATR"] = tr.rolling(14, min_periods=14).mean()
+    out["EMA50"] = out["Close"].ewm(span=50, adjust=False).mean()
+    out["EMA200"] = out["Close"].ewm(span=200, adjust=False).mean()
+    return out
+
+
+def _zone_state(df, origin_idx, lower, upper, direction):
+    """Fresh: no later overlap; Touched: partial mitigation; fully crossed zones are excluded."""
+    later = df.iloc[origin_idx + 1:]
+    if later.empty:
+        return "Fresh"
+    touched = False
+    for _, candle in later.iterrows():
+        overlaps = candle["Low"] <= upper and candle["High"] >= lower
+        if not overlaps:
+            continue
+        touched = True
+        # تماس جزئی حفظ می‌شود؛ اگر در هر کندل بعدی کل زون با ویک رد شود، زون حذف می‌شود.
+        fully_crossed = candle["Low"] < lower if direction == "Bullish" else candle["High"] > upper
+        if fully_crossed:
+            return "Invalidated"
+    return "Touched" if touched else "Fresh"
+
+
+def find_swings(df, left=3, right=3):
+    highs, lows = [], []
+    h = df["High"].to_numpy()
+    l = df["Low"].to_numpy()
+    # فقط پیوت‌هایی که کندل‌های سمت راستشان بسته شده‌اند.
+    for i in range(left, len(df) - right):
+        if h[i] == np.max(h[i-left:i+right+1]) and np.sum(h[i-left:i+right+1] == h[i]) == 1:
+            highs.append((i, float(h[i])))
+        if l[i] == np.min(l[i-left:i+right+1]) and np.sum(l[i-left:i+right+1] == l[i]) == 1:
+            lows.append((i, float(l[i])))
+    return highs, lows
+
+
+def _structure_events(df, left=3, right=3):
+    """Return confirmed swing-break events without using pivots before right-side confirmation."""
+    highs, lows = find_swings(df, left, right)
+    high_by_confirm = {}
+    low_by_confirm = {}
+    for idx, price in highs:
+        high_by_confirm.setdefault(idx + right, []).append((idx, price))
+    for idx, price in lows:
+        low_by_confirm.setdefault(idx + right, []).append((idx, price))
+
+    active_high = active_low = None
+    broken_high_idx = broken_low_idx = None
+    last_direction = None
+    events = []
+    for i in range(1, len(df)):
+        for pivot in high_by_confirm.get(i, []):
+            active_high = pivot
+        for pivot in low_by_confirm.get(i, []):
+            active_low = pivot
+        previous_close = float(df["Close"].iloc[i - 1])
+        close = float(df["Close"].iloc[i])
+        bullish = (active_high is not None and active_high[0] != broken_high_idx
+                   and previous_close <= active_high[1] and close > active_high[1])
+        bearish = (active_low is not None and active_low[0] != broken_low_idx
+                   and previous_close >= active_low[1] and close < active_low[1])
+        # If one candle closes through both opposing swing levels, direction is ambiguous.
+        if bullish == bearish:
+            continue
+        direction = "BULLISH" if bullish else "BEARISH"
+        pivot = active_high if bullish else active_low
+        if bullish:
+            broken_high_idx = pivot[0]
+        else:
+            broken_low_idx = pivot[0]
+        event_type = "CHoCH" if last_direction and direction != last_direction else "BOS"
+        events.append({"idx": i, "direction": direction, "type": event_type,
+                       "level": float(pivot[1]),
+                       "color": "#2563eb" if bullish else "#6b7280"})
+        last_direction = direction
+    return events, active_high, active_low
+
+
+def detect_structure(df):
+    """Classify the latest confirmed close-break as BOS or CHoCH."""
+    if len(df) < 12:
         return "RANGING", None, None, None
-    last_close = df['Close'].iloc[-1]
-    last_sh_idx, last_sh = swing_highs[-1]
-    prev_sh_idx, prev_sh = swing_highs[-2]
-    last_sl_idx, last_sl = swing_lows[-1]
-    prev_sl_idx, prev_sl = swing_lows[-2]
-    if last_close > last_sh:
-        return "BOS BULLISH", {"type": "BOS", "level": last_sh, "color": "#00E676"}, last_sh, None
-    if last_close < last_sl:
-        return "BOS BEARISH", {"type": "BOS", "level": last_sl, "color": "#FF5252"}, None, last_sl
-    if last_close > prev_sh and last_sl < prev_sl:
-        return "CHOCH BULLISH", {"type": "CHoCH", "level": prev_sh, "color": "#00B0FF"}, prev_sh, None
-    if last_close < prev_sl and last_sh > prev_sh:
-        return "CHOCH BEARISH", {"type": "CHoCH", "level": prev_sl, "color": "#FF6D00"}, None, prev_sl
-    return "RANGING", None, last_sh, last_sl
+    events, swing_high, swing_low = _structure_events(df)
+    latest = events[-1] if events and events[-1]["idx"] == len(df) - 1 else None
+    if latest is None:
+        return "RANGING", None, swing_high, swing_low
+    return latest["direction"], {k: v for k, v in latest.items() if k != "idx"}, swing_high, swing_low
 
-def _detect_obs(df, atr):
+
+def detect_order_blocks(df, lookback=LOOKBACK_ZONES, max_zones=8):
+    """Detect OBs only when the displacement candle also breaks confirmed structure."""
     obs = []
-    for i in range(len(df) - 2, max(len(df) - 200, 20), -1):
-        if len(obs) >= 5: break
-        body = abs(df['Close'].iloc[i] - df['Open'].iloc[i])
-        if df['Close'].iloc[i] > df['Open'].iloc[i] and body > df['ATR'].iloc[i] * 1.2:
-            for j in range(i - 1, max(i - 4, 0), -1):
-                if df['Close'].iloc[j] < df['Open'].iloc[j]:
-                    zone = (df['Low'].iloc[j], df['High'].iloc[j])
-                    future_closes = df['Close'].iloc[j+1:]
-                    if (future_closes < zone[0]).any(): break
-                    penetrated = ((df['Low'].iloc[j+1:] <= zone[1]) & (df['High'].iloc[j+1:] >= zone[0])).any()
-                    status = "Tested" if penetrated else "Fresh"
-                    obs.append({"zone": zone, "idx": j, "type": "Bullish", "status": status})
-                    break
-        elif df['Close'].iloc[i] < df['Open'].iloc[i] and body > df['ATR'].iloc[i] * 1.2:
-            for j in range(i - 1, max(i - 4, 0), -1):
-                if df['Close'].iloc[j] > df['Open'].iloc[j]:
-                    zone = (df['Low'].iloc[j], df['High'].iloc[j])
-                    future_closes = df['Close'].iloc[j+1:]
-                    if (future_closes > zone[1]).any(): break
-                    penetrated = ((df['Low'].iloc[j+1:] <= zone[1]) & (df['High'].iloc[j+1:] >= zone[0])).any()
-                    status = "Tested" if penetrated else "Fresh"
-                    obs.append({"zone": zone, "idx": j, "type": "Bearish", "status": status})
-                    break
-    return sorted(obs, key=lambda x: x['status'] != "Fresh")[:3]
+    start = max(3, len(df) - lookback)
+    structure_events, _, _ = _structure_events(df)
+    break_events = {event["idx"]: event for event in structure_events}
+    for impulse_idx in range(start, len(df)):
+        event = break_events.get(impulse_idx)
+        if event is None:
+            continue
+        candle = df.iloc[impulse_idx]
+        atr = candle["ATR"]
+        if not np.isfinite(atr) or atr <= 0:
+            continue
+        body = abs(candle["Close"] - candle["Open"])
+        if body < 1.2 * atr:
+            continue
+        direction = "Bullish" if event["direction"] == "BULLISH" else "Bearish"
+        candle_direction = "Bullish" if candle["Close"] > candle["Open"] else "Bearish"
+        if direction != candle_direction:
+            continue
+        # آخرین کندل مخالف در سه کندل قبل از حرکت پرقدرت
+        source_idx = None
+        for j in range(impulse_idx - 1, max(impulse_idx - 4, -1), -1):
+            source = df.iloc[j]
+            opposite = source["Close"] < source["Open"] if direction == "Bullish" else source["Close"] > source["Open"]
+            if opposite:
+                source_idx = j
+                break
+        if source_idx is None:
+            continue
+        source = df.iloc[source_idx]
+        lower, upper = float(source["Low"]), float(source["High"])
+        state = _zone_state(df, source_idx, lower, upper, direction)
+        if state in ("Fresh", "Touched"):
+            obs.append({"zone": (lower, upper), "idx": source_idx, "impulse_idx": impulse_idx, "type": direction, "status": state})
+    # جدیدترین‌ها؛ یک OB برای یک کندل مبدأ تکرار نشود.
+    unique = {}
+    for ob in sorted(obs, key=lambda x: x["impulse_idx"], reverse=True):
+        unique.setdefault((ob["idx"], ob["type"]), ob)
+    return list(unique.values())[:max_zones]
 
-def _detect_fvgs(df, atr, min_size_ratio=0.3):
+
+def detect_fvgs(df, lookback=LOOKBACK_ZONES, max_zones=8):
     fvgs = []
-    for i in range(len(df) - 2, max(len(df) - 200, 2), -1):
-        if len(fvgs) >= 5: break
-        if df['Low'].iloc[i] > df['High'].iloc[i-2]:
-            gap = df['Low'].iloc[i] - df['High'].iloc[i-2]
-            if gap < atr * min_size_ratio: continue
-            zone = (df['High'].iloc[i-2], df['Low'].iloc[i])
-            if (df['Close'].iloc[i+1:] < zone[0]).any(): continue
-            penetrated = ((df['Low'].iloc[i+1:] <= zone[1]) & (df['High'].iloc[i+1:] >= zone[0])).any()
-            status = "Tested" if penetrated else "Fresh"
-            fvgs.append({"zone": zone, "idx": i, "type": "Bullish", "status": status})
-        elif df['High'].iloc[i] < df['Low'].iloc[i-2]:
-            gap = df['Low'].iloc[i-2] - df['High'].iloc[i]
-            if gap < atr * min_size_ratio: continue
-            zone = (df['High'].iloc[i], df['Low'].iloc[i-2])
-            if (df['Close'].iloc[i+1:] > zone[1]).any(): continue
-            penetrated = ((df['Low'].iloc[i+1:] <= zone[1]) & (df['High'].iloc[i+1:] >= zone[0])).any()
-            status = "Tested" if penetrated else "Fresh"
-            fvgs.append({"zone": zone, "idx": i, "type": "Bearish", "status": status})
-    return sorted(fvgs, key=lambda x: x['status'] != "Fresh")[:3]
+    start = max(2, len(df) - lookback)
+    for i in range(start, len(df)):
+        # سه کندل: کندل اول i-2 و کندل سوم i
+        if df["Low"].iloc[i] > df["High"].iloc[i-2]:
+            lower, upper, direction = float(df["High"].iloc[i-2]), float(df["Low"].iloc[i]), "Bullish"
+        elif df["High"].iloc[i] < df["Low"].iloc[i-2]:
+            lower, upper, direction = float(df["High"].iloc[i]), float(df["Low"].iloc[i-2]), "Bearish"
+        else:
+            continue
+        if upper <= lower:
+            continue
+        state = _zone_state(df, i, lower, upper, direction)
+        if state in ("Fresh", "Touched"):
+            fvgs.append({"zone": (lower, upper), "idx": i, "type": direction, "status": state})
+    return sorted(fvgs, key=lambda x: x["idx"], reverse=True)[:max_zones]
 
-def _detect_eq_levels(df, atr, lookback=80, tolerance_ratio=0.2):
-    eq_levels = []
-    tol = atr * tolerance_ratio
-    recent = df.tail(lookback)
-    swing_highs, swing_lows = _find_swings(recent, lookback=3)
-    for a in range(len(swing_highs)):
-        for b in range(a + 1, len(swing_highs)):
-            if abs(swing_highs[a][1] - swing_highs[b][1]) < tol:
-                eq_levels.append({"type": "EQH", "level": (swing_highs[a][1] + swing_highs[b][1]) / 2,
-                    "start_idx": swing_highs[a][0] + (len(df) - lookback), "end_idx": len(df) - 1})
+
+def liquidity_levels(df, atr):
+    highs, lows = find_swings(df.tail(90).reset_index(drop=True), 2, 2)
+    tol = max(float(atr) * 0.12, 1e-9)
+    levels = []
+    for kind, pivots in (("EQH", highs), ("EQL", lows)):
+        for a in range(len(pivots)):
+            for b in range(a + 1, len(pivots)):
+                if abs(pivots[a][1] - pivots[b][1]) <= tol:
+                    levels.append({"type": kind, "level": (pivots[a][1] + pivots[b][1]) / 2,
+                                   "start_idx": pivots[a][0], "end_idx": pivots[b][0]})
+                    break
+            if levels and levels[-1]["type"] == kind:
                 break
-        if len(eq_levels) >= 2: break
-    for a in range(len(swing_lows)):
-        for b in range(a + 1, len(swing_lows)):
-            if abs(swing_lows[a][1] - swing_lows[b][1]) < tol:
-                eq_levels.append({"type": "EQL", "level": (swing_lows[a][1] + swing_lows[b][1]) / 2,
-                    "start_idx": swing_lows[a][0] + (len(df) - lookback), "end_idx": len(df) - 1})
-                break
-        if len(eq_levels) >= 4: break
-    return eq_levels[:4]
+    return levels
+
+
+def detect_liquidity_sweep(df, levels):
+    if len(df) < 2:
+        return None
+    candle = df.iloc[-1]
+    for level in levels:
+        price_level = level["level"]
+        if level["type"] == "EQL" and candle["Low"] < price_level and candle["Close"] > price_level:
+            return {"type": "BULLISH_SWEEP", "level": price_level}
+        if level["type"] == "EQH" and candle["High"] > price_level and candle["Close"] < price_level:
+            return {"type": "BEARISH_SWEEP", "level": price_level}
+    return None
+
+
+def drop_incomplete_last_candle(df, interval, now=None):
+    """Drop the newest bar only when its timestamp proves it is still forming.
+
+    Biquote timestamps are treated as candle-open times. If timestamps are absent,
+    callers must not silently pretend the final bar is closed.
+    """
+    if not isinstance(df.index, pd.DatetimeIndex) or len(df) == 0:
+        raise ValueError("برای تأیید بسته‌شدن کندل، timestamp معتبر از منبع داده لازم است")
+    delta = timeframe_delta(interval)
+    now = now or pd.Timestamp.now(tz="UTC")
+    last_time = df.index[-1]
+    if last_time.tzinfo is None:
+        last_time = last_time.tz_localize("UTC")
+    else:
+        last_time = last_time.tz_convert("UTC")
+    if last_time + delta > now:
+        closed = df.iloc[:-1].copy()
+        if len(closed) < 60:
+            raise ValueError("پس از حذف کندل در حال تشکیل، داده بسته‌شده کافی نیست")
+        return closed
+    return df.copy()
+
+
+def get_mtf_context(symbol):
+    """Require 4H and 1H EMA50/EMA100 agreement; never infer missing context."""
+    directions = {}
+    for tf, limit in (("4h", 350), ("1h", 500)):
+        try:
+            raw = fetch_ohlc(symbol, tf, limit)
+            higher = add_indicators(drop_incomplete_last_candle(raw, tf))
+            higher["EMA100"] = higher["Close"].ewm(span=100, adjust=False).mean()
+            last = higher.iloc[-1]
+            directions[tf] = ("BULLISH" if last["EMA50"] > last["EMA100"]
+                              else "BEARISH" if last["EMA50"] < last["EMA100"] else "NEUTRAL")
+        except Exception as exc:
+            log.warning("%s MTF unavailable for %s: %s", tf, symbol, exc)
+            return "UNAVAILABLE"
+    if directions["4h"] == directions["1h"] and directions["4h"] in ("BULLISH", "BEARISH"):
+        return directions["4h"]
+    return "MIXED"
+
+
+def historical_mtf_context(ohlc_4h, ohlc_1h, signal_close_time):
+    """Return 4H/1H direction using only candles fully closed by signal_close_time."""
+    directions = []
+    for frame, tf in ((ohlc_4h, "4h"), (ohlc_1h, "1h")):
+        if not isinstance(frame.index, pd.DatetimeIndex):
+            return "UNAVAILABLE"
+        close_times = frame.index + timeframe_delta(tf)
+        available = frame.loc[close_times <= signal_close_time]
+        if len(available) < 100:
+            return "UNAVAILABLE"
+        close = available["Close"]
+        ema50 = close.ewm(span=50, adjust=False).mean().iloc[-1]
+        ema100 = close.ewm(span=100, adjust=False).mean().iloc[-1]
+        directions.append("BULLISH" if ema50 > ema100 else "BEARISH" if ema50 < ema100 else "NEUTRAL")
+    if directions[0] == directions[1] and directions[0] in ("BULLISH", "BEARISH"):
+        return directions[0]
+    return "MIXED"
+
+
+def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE", drop_last=False):
+    df = add_indicators(df)
+    # در تحلیل زنده آخرین کندل کنار گذاشته می‌شود؛ در بک‌تست همه کندل‌های ورودی بسته‌شده‌اند.
+    work = df.iloc[:-1].copy() if drop_last and len(df) > 3 else df.copy()
+    if len(work) < 60:
+        raise ValueError("پس از کنار گذاشتن کندل باز، داده بسته‌شده کافی نیست")
+    last = work.iloc[-1]
+    price = float(last["Close"])
+    atr = float(last["ATR"])
+    if not np.isfinite(atr) or atr <= 0:
+        raise ValueError("ATR معتبر محاسبه نشد")
+
+    # EMA100 به‌جای EMA200 انتخاب شده چون سقف تاریخچه برخی تایم‌فریم‌های Biquote کمتر از ۲۰۰ کندل است.
+    ema100 = work["Close"].ewm(span=100, adjust=False).mean().iloc[-1]
+    trend = "BULLISH" if last["EMA50"] > ema100 else "BEARISH"
+    structure, bos, swing_high, swing_low = detect_structure(work)
+    obs = detect_order_blocks(work)
+    fvgs = detect_fvgs(work)
+    eq_levels = liquidity_levels(work, atr)
+    liquidity_sweep = detect_liquidity_sweep(work, eq_levels)
+
+    range_df = work.tail(50)
+    dealing_high, dealing_low = float(range_df["High"].max()), float(range_df["Low"].min())
+    midpoint = (dealing_high + dealing_low) / 2
+    pd_zone = "DISCOUNT" if price < midpoint else "PREMIUM"
+
+    # امتیاز هم‌خوانی شواهد (۰ تا ۱۰۰)، نه احتمال برد.
+    score = 0
+    reasons = []
+    direction = "BULLISH" if structure == "BULLISH" else "BEARISH" if structure == "BEARISH" else None
+    if trend == direction and direction:
+        score += 15; reasons.append("روند EMA50/EMA100 با جهت شکست ساختار هم‌سو است (+15)")
+    if direction:
+        score += 25; reasons.append("شکست ساختار با بسته‌شدن کندل پشت Swing تأیید شده (+25)")
+    body = abs(float(last["Close"] - last["Open"]))
+    if body >= 1.0 * atr:
+        score += 10; reasons.append("کندل تأیید دارای بدنه حداقل یک ATR است (+10)")
+    aligned_obs = [o for o in obs if direction and o["type"] == ("Bullish" if direction == "BULLISH" else "Bearish")]
+    aligned_fvgs = [f for f in fvgs if direction and f["type"] == ("Bullish" if direction == "BULLISH" else "Bearish")]
+    if aligned_obs:
+        fresh = any(o["status"] == "Fresh" for o in aligned_obs)
+        score += 15 if fresh else 9
+        reasons.append(f"OB هم‌جهت {'دست‌نخورده' if fresh else 'با برخورد جزئی'} موجود است (+{15 if fresh else 9})")
+    if aligned_fvgs:
+        fresh = any(f["status"] == "Fresh" for f in aligned_fvgs)
+        score += 10 if fresh else 6
+        reasons.append(f"FVG هم‌جهت {'دست‌نخورده' if fresh else 'با پرشدگی جزئی'} موجود است (+{10 if fresh else 6})")
+    if eq_levels:
+        reasons.append(f"سطح نقدینگی {eq_levels[0]['type']} شناسایی شده")
+    if liquidity_sweep and ((direction == "BULLISH" and liquidity_sweep["type"] == "BULLISH_SWEEP") or (direction == "BEARISH" and liquidity_sweep["type"] == "BEARISH_SWEEP")):
+        score += 8; reasons.append("Sweep نقدینگی با بسته‌شدن قیمت در سمت امن سطح تأیید شد (+8)")
+    if (direction == "BULLISH" and pd_zone == "DISCOUNT") or (direction == "BEARISH" and pd_zone == "PREMIUM"):
+        score += 7; reasons.append(f"قیمت در ناحیه {pd_zone} متناسب با جهت ستاپ است (+7)")
+    if mtf == direction and direction:
+        score += 10; reasons.append("روند واقعی تایم‌فریم ۴ ساعته هم‌جهت است (+10)")
+    elif mtf in ("BULLISH", "BEARISH") and direction and mtf != direction:
+        reasons.append("هشدار: روند ۴ ساعته خلاف جهت ستاپ است؛ سیگنال مسدود می‌شود")
+
+    # امتیازهای عمومی هستند، اما هر موتور شرط اختصاصی خودش را هم دارد.
+    score = min(score, 100)
+    signal, entry, sl, tp1, tp2, tp3 = "WAIT", None, None, None, None, None
+    has_ob = bool(aligned_obs)
+    has_fvg = bool(aligned_fvgs)
+    has_liquidity = bool(eq_levels)
+    if strategy == "SMC":
+        zone_confirmation = has_ob
+    elif strategy == "ICT":
+        zone_confirmation = has_fvg and bool(liquidity_sweep) and liquidity_sweep["type"] == ("BULLISH_SWEEP" if direction == "BULLISH" else "BEARISH_SWEEP")
+    elif strategy == "PROP":
+        zone_confirmation = has_ob and has_fvg and bool(liquidity_sweep) and liquidity_sweep["type"] == ("BULLISH_SWEEP" if direction == "BULLISH" else "BEARISH_SWEEP") and mtf == direction
+    else:  # COMBINED
+        zone_confirmation = has_ob or has_fvg
+    # شروط اجباری؛ امتیاز بالا به‌تنهایی سیگنال نمی‌سازد.
+    # همه روش‌ها برای ورود به هم‌جهتی 4H و 1H نیاز دارند.
+    mtf_aligned = mtf == direction
+    direction_confirmed = direction is not None and trend == direction
+    momentum_confirmed = body >= 0.8 * atr
+    # سیگنال فقط با توافق واقعی 4H و 1H صادر می‌شود؛ MIXED/UNAVAILABLE مسدود است.
+    def distance_to_nearest_zone(zones):
+        return min((max(lo - price, 0.0, price - hi) for lo, hi in zones), default=float("inf"))
+
+    ob_distance = distance_to_nearest_zone([z["zone"] for z in aligned_obs])
+    fvg_distance = distance_to_nearest_zone([z["zone"] for z in aligned_fvgs])
+    if strategy == "SMC":
+        late_entry_ok = ob_distance <= 2.5 * atr
+    elif strategy == "ICT":
+        late_entry_ok = fvg_distance <= 2.5 * atr
+    elif strategy == "PROP":
+        late_entry_ok = max(ob_distance, fvg_distance) <= 2.5 * atr
+    else:
+        late_entry_ok = min(ob_distance, fvg_distance) <= 2.5 * atr
+    mandatory = bool(direction_confirmed and momentum_confirmed and zone_confirmation
+                     and mtf_aligned and late_entry_ok)
+    if mandatory and score >= 65:
+        entry = price
+        risk = float(settings.get("atr_mult", 1.5)) * atr
+        if direction == "BULLISH":
+            signal, sl = "BUY", entry - risk
+            tp1, tp2, tp3 = entry + 2*risk, entry + 3*risk, entry + 4*risk
+        else:
+            signal, sl = "SELL", entry + risk
+            tp1, tp2, tp3 = entry - 2*risk, entry - 3*risk, entry - 4*risk
+        levels_valid = (all(np.isfinite(v) for v in (entry, sl, tp1, tp2, tp3))
+                        and ((signal == "BUY" and sl < entry < tp1 < tp2 < tp3)
+                             or (signal == "SELL" and sl > entry > tp1 > tp2 > tp3)))
+        if not levels_valid:
+            signal, entry, sl, tp1, tp2, tp3 = "WAIT", None, None, None, None, None
+            reasons.append("سطوح ورود و مدیریت ریسک معتبر نیستند؛ سیگنال لغو شد")
+        else:
+            reasons.append("تمام شروط اجباری جهت، ساختار، مومنتوم و زون برقرار است؛ سیگنال صادر شد")
+    else:
+        if not direction: reasons.append("شکست ساختار معتبر وجود ندارد؛ ورود مسدود است")
+        if direction and trend != direction: reasons.append("روند تایم‌فریم با جهت ساختار هم‌سو نیست")
+        if not zone_confirmation:
+            if strategy == "ICT": reasons.append("برای ICT، FVG هم‌جهت و Sweep نقدینگی معتبر هم‌زمان وجود ندارد")
+            elif strategy == "SMC": reasons.append("برای SMC، OB هم‌جهت معتبر وجود ندارد")
+            elif strategy == "PROP": reasons.append("برای PROP، OB و FVG و Sweep و هم‌جهتی 4H هم‌زمان تأیید نشده‌اند")
+            else: reasons.append("OB یا FVG معتبر هم‌جهت برای تأیید ورود وجود ندارد")
+        if body < 0.8 * atr: reasons.append("قدرت کندل تأیید برای ورود کافی نیست")
+        if not mtf_aligned: reasons.append("هم‌جهتی هم‌زمان 4H و 1H تأیید نشد یا داده آن‌ها در دسترس نیست")
+        if not late_entry_ok: reasons.append("قیمت بیش از ۲.۵ ATR از نزدیک‌ترین زون هم‌جهت فاصله گرفته؛ ورود دیرهنگام مسدود شد")
+        if score < 65: reasons.append("امتیاز هم‌خوانی به حداقل ۶۵ نرسیده است")
+
+    digits = 2 if "XAU" in symbol else (3 if "JPY" in symbol else 5)
+    return {
+        "signal": signal, "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
+        "obs": obs, "fvgs": fvgs, "bos": bos, "trend": trend, "mtf": mtf,
+        "eq_levels": eq_levels, "liquidity_sweep": liquidity_sweep, "score": score, "reasons": reasons, "digits": digits,
+        "symbol": symbol, "tf": interval, "strategy": strategy, "atr": atr,
+        "pd_zone": pd_zone, "dealing_high": dealing_high, "dealing_low": dealing_low,
+        "asof": str(work.index[-1])
+    }
+
 
 def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=0):
     try:
-        settings = get_user_settings(user_id)
-        atr_mult = settings['atr_mult']
-        dxy_filter = settings['dxy_filter']
-        rr_ratio = settings.get('rr_ratio', 3.0)
-        limit_map = {"1m": 500, "5m": 500, "15m": 500, "30m": 500, "1h": 500, "4h": 500, "1d": 500}
-        raw = bq.ohlc(symbol, interval=interval, limit=limit_map.get(interval, 500))
-        if not raw or len(raw) < 100:
-            return None, None, "⚠️ داده کافی نیست."
-        df = pd.DataFrame(raw)
-        df.columns = [c.lower() for c in df.columns]
-        if 'time' in df.columns:
-            df = df.sort_values(by='time').reset_index(drop=True)
-            df['time'] = pd.to_datetime(df['time'])
-            df.set_index('time', inplace=True)
-        elif 'opentime' in df.columns:
-            df = df.sort_values(by='opentime').reset_index(drop=True)
-            df['opentime'] = pd.to_datetime(df['opentime'])
-            df.set_index('opentime', inplace=True)
-        else:
-            return None, None, "⚠️ ستون زمان در داده نیست."
-        df.rename(columns={'open': 'Open', 'high': 'High', 'low': 'Low', 'close': 'Close'}, inplace=True)
-        current_close = df['Close'].iloc[-1]
-        last_closed = df['Close'].iloc[-2]
-        digits = 2 if "XAU" in symbol else 5
-        df['ema50'] = df['Close'].ewm(span=50, adjust=False).mean()
-        df['ema200'] = df['Close'].ewm(span=200, adjust=False).mean()
-        macro_trend = "BULLISH" if df['ema50'].iloc[-1] > df['ema200'].iloc[-1] else "BEARISH"
-        df['TR'] = np.maximum(df['High'] - df['Low'], np.maximum(abs(df['High'] - df['Close'].shift()), abs(df['Low'] - df['Close'].shift())))
-        df['ATR'] = df['TR'].rolling(window=14).mean()
-        atr = df['ATR'].iloc[-1]
-        if pd.isna(atr):
-            return None, None, "⚠️ ATR هنوز محاسبه نشده."
-        min_dist = 5.0 if "XAU" in symbol else 0.0010
-        dxy_warning = ""
-        if dxy_filter:
-            try:
-                raw_dxy = bq.ohlc("DXY", interval=interval, limit=20)
-                if raw_dxy:
-                    df_dxy = pd.DataFrame(raw_dxy)
-                    df_dxy.columns = [c.lower() for c in df_dxy.columns]
-                    if 'close' in df_dxy.columns and len(df_dxy) >= 5:
-                        dxy_trend = "UP" if df_dxy['close'].iloc[-1] > df_dxy['close'].iloc[-5] else "DOWN"
-                        if symbol in ["EURUSD", "GBPUSD", "XAUUSD"]:
-                            if dxy_trend == "UP" and macro_trend == "BULLISH":
-                                dxy_warning = "⚠️ هشدار DXY: دلار صعودی است، خرید ریسک دارد!"
-                            elif dxy_trend == "DOWN" and macro_trend == "BEARISH":
-                                dxy_warning = "⚠️ هشدار DXY: دلار نزولی است، فروش ریسک دارد!"
-            except Exception:
-                pass
-        structure, bos_choch, swing_high, swing_low = _detect_structure(df, atr)
-        eq_levels = _detect_eq_levels(df, atr)
-        obs = _detect_obs(df, atr)
-        fvgs = _detect_fvgs(df, atr)
-        score = 0
-        reasons = []
-        if strategy in ["SMC", "COMBINED"]:
-            if "BOS" in structure:
-                score += 3; reasons.append("[SMC] BOS تایید شد")
-            elif "CHOCH" in structure:
-                score += 2; reasons.append("[SMC] CHoCH تایید شد")
-            fresh_obs = [o for o in obs if o['status'] == "Fresh"]
-            tested_obs = [o for o in obs if o['status'] == "Tested"]
-            if fresh_obs:
-                score += 3; reasons.append("[SMC] OB دست‌نخورده")
-            elif tested_obs:
-                score += 1; reasons.append("[SMC] OB تست‌شده یافت شد")
-            else:
-                reasons.append("[SMC] OB معتبری یافت نشد")
-            if swing_high and swing_low:
-                mid = (swing_high + swing_low) / 2
-                if (macro_trend == "BULLISH" and current_close < mid) or (macro_trend == "BEARISH" and current_close > mid):
-                    score += 2; reasons.append("[SMC] هم‌سویی با ناحیه قیمتی")
-        if strategy in ["ICT", "COMBINED"]:
-            if [f for f in fvgs if f['status'] == "Fresh"]:
-                score += 2; reasons.append("[ICT] FVG دست‌نخورده")
-            if eq_levels:
-                score += 1; reasons.append(f"[ICT] نقدینگی {eq_levels[0]['type']}")
-            if time(7, 0) <= datetime.utcnow().time() <= time(10, 0):
-                score += 1; reasons.append("[ICT] London Killzone")
-        if strategy == "PROP":
-            reasons.append(f"[PROP] هم‌سویی با روند 4H ({'صعودی' if macro_trend == 'BULLISH' else 'نزولی'})")
-            score += 2
-            prop_setup = False
-            if datetime.utcnow().hour >= 7:
-                today = df.index[-1].date()
-                asian_data = df[(df.index.date == today) & (df.index.hour < 7)]
-                if len(asian_data) > 0:
-                    asian_high = asian_data['High'].max()
-                    asian_low = asian_data['Low'].min()
-                    if current_close > asian_high and macro_trend == "BULLISH":
-                        prop_setup = True; reasons.append("[PROP] Sweep بالای رنج آسیا")
-                    elif current_close < asian_low and macro_trend == "BEARISH":
-                        prop_setup = True; reasons.append("[PROP] Sweep زیر رنج آسیا")
-            if prop_setup:
-                score += 3
-            if any(o['status'] == "Fresh" for o in obs):
-                score += 2; reasons.append("[PROP] ورود از OB")
-            if time(7, 0) <= datetime.utcnow().time() <= time(16, 0):
-                score += 1; reasons.append("[PROP] در سشن معتبر")
-            if not reasons:
-                reasons.append("شرایط پراپ فراهم نیست")
-        signal = "WAIT (منتظر بمانید)"
-        entry = sl = tp1 = tp2 = tp3 = tp4 = tp5 = tp6 = tp7 = None
-        if score >= 6:
-            direction = None
-            if "BULLISH" in structure and macro_trend == "BULLISH":
-                direction = "BUY"
-            elif "BEARISH" in structure and macro_trend == "BEARISH":
-                direction = "SELL"
-            elif strategy == "PROP" and macro_trend == "BULLISH" and any(o['type'] == "Bullish" and o['status'] == "Fresh" for o in obs):
-                direction = "BUY"
-            elif strategy == "PROP" and macro_trend == "BEARISH" and any(o['type'] == "Bearish" and o['status'] == "Fresh" for o in obs):
-                direction = "SELL"
-            if direction:
-                entry = last_closed
-                sl_dist = max(atr * atr_mult, min_dist)
-                if direction == "BUY":
-                    signal = "BUY (خرید)"
-                    sl = entry - sl_dist
-                    risk = entry - sl
-                    tp1 = entry + risk * 2; tp2 = entry + risk * rr_ratio
-                    tp3 = entry + risk * (rr_ratio + 1); tp4 = entry + risk * (rr_ratio + 2)
-                    tp5 = entry + risk * (rr_ratio + 3); tp6 = entry + risk * (rr_ratio + 4)
-                    tp7 = entry + risk * (rr_ratio + 5)
-                else:
-                    signal = "SELL (فروش)"
-                    sl = entry + sl_dist
-                    risk = sl - entry
-                    tp1 = entry - risk * 2; tp2 = entry - risk * rr_ratio
-                    tp3 = entry - risk * (rr_ratio + 1); tp4 = entry - risk * (rr_ratio + 2)
-                    tp5 = entry - risk * (rr_ratio + 3); tp6 = entry - risk * (rr_ratio + 4)
-                    tp7 = entry - risk * (rr_ratio + 5)
-        return df, {
-            "signal": signal, "entry": entry, "sl": sl,
-            "tp1": tp1, "tp2": tp2, "tp3": tp3, "tp4": tp4, "tp5": tp5, "tp6": tp6, "tp7": tp7,
-            "current_price": current_close, "obs": obs, "fvgs": fvgs, "bos": bos_choch,
-            "trend": macro_trend, "eq_levels": eq_levels, "score": score, "reasons": reasons,
-            "digits": digits, "dxy_warning": dxy_warning,
-            "strategy": strategy, "symbol": symbol, "tf": interval
-        }, None
-    except Exception as e:
-        return None, None, str(e)
+        settings = get_user_settings(user_id) if user_id else {"atr_mult": 1.5, "rr_ratio": 2.0, "dxy_filter": 0}
+        raw_df = fetch_ohlc(symbol, interval, 600)
+        df = drop_incomplete_last_candle(raw_df, interval)
+        mtf = get_mtf_context(symbol)
+        sd = analyze_dataframe(df, symbol, interval, strategy, settings, mtf, drop_last=False)
+        return df, sd, None
+    except Exception as exc:
+        log.exception("Analysis failed")
+        return None, None, str(exc)
 
-# ==========================================
-# بخش ۴: رسم چارت
-# ==========================================
+
+# ============================================================
+# Chart: 150 candles + accurate zone coordinates
+# ============================================================
 def generate_chart(df, sd):
+    fig = None
     try:
-        mc = mpf.make_marketcolors(up='#3b82f6', down='#9ca3af', edge='inherit', wick='inherit')
-        s = mpf.make_mpf_style(marketcolors=mc, gridstyle='-', y_on_right=True,
-            facecolor='white', edgecolor='white', figcolor='white', gridcolor='#F0F0F0',
-            rc={'axes.labelcolor': 'black', 'xtick.color': 'black', 'ytick.color': 'black', 'font.size': 10})
-        plot_cols = ['Open', 'High', 'Low', 'Close']
-        if 'Volume' in df.columns and df['Volume'].notna().any() and (df['Volume'] != 0).any():
-            plot_cols.append('Volume')
-        n_plot = min(150, len(df))
-        plot_data = df[plot_cols].tail(n_plot).copy()
-        plot_data.index = pd.to_datetime(plot_data.index)
-        fig, axes = mpf.plot(plot_data, type='candle', style=s, volume=False, returnfig=True,
-            figsize=(14, 7), scale_padding={'left': 0.1, 'right': 0.25, 'top': 1, 'bottom': 1}, xrotation=0)
+        plot_data = df.tail(CHART_CANDLES).copy()
+        if len(plot_data) < 20:
+            return None
+        mc = mpf.make_marketcolors(up="#2563eb", down="#9ca3af", edge="inherit", wick="inherit")
+        style = mpf.make_mpf_style(marketcolors=mc, gridstyle="-", y_on_right=True,
+            facecolor="white", edgecolor="white", figcolor="white", gridcolor="#eeeeee",
+            rc={"axes.labelcolor": "black", "xtick.color": "black", "ytick.color": "black", "font.size": 8})
+        fig, axes = mpf.plot(plot_data, type="candle", style=style, volume=False, returnfig=True,
+            figsize=(14, 8), xrotation=0, tight_layout=True,
+            scale_padding={"left": 0.25, "right": 0.25, "top": 0.7, "bottom": 0.7})
         ax = axes[0]
         ax.set_xticklabels([])
-        offset = len(df) - n_plot
-        end_x = n_plot - 1
-        def safe_x(idx):
-            x = idx - offset
-            if x < 0 or x > end_x: return None
-            return x
-        for ob in sd.get('obs', []):
-            try:
-                x = safe_x(ob['idx'])
-                if x is None: continue
-                y_bot, y_top = ob['zone']
-                if y_top <= y_bot: continue
-                ax.add_patch(patches.Rectangle((x, y_bot), max(end_x - x, 1), y_top - y_bot,
-                    linewidth=0.8, edgecolor='black', facecolor='none', zorder=1))
-                ax.text(x + 1, (y_top + y_bot) / 2, f"OB ({ob['type']} - {ob['status']})",
-                    fontsize=8, color='black', ha='left', va='center', zorder=3)
-            except: pass
-        for fvg in sd.get('fvgs', []):
-            try:
-                x = safe_x(fvg['idx'])
-                if x is None: continue
-                y_bot, y_top = fvg['zone']
-                if y_top <= y_bot: continue
-                ax.add_patch(patches.Rectangle((x, y_bot), max(end_x - x, 1), y_top - y_bot,
-                    linewidth=0.8, edgecolor='black', facecolor='none', zorder=1))
-                ax.text(x + 1, (y_top + y_bot) / 2, f"FVG ({fvg['status']})",
-                    fontsize=8, color='black', ha='left', va='center', zorder=3)
-            except: pass
-        for eq in sd.get('eq_levels', []):
-            try:
-                s_x = safe_x(eq['start_idx']); e_x = safe_x(eq['end_idx'])
-                if s_x is None or e_x is None: continue
-                if e_x <= s_x: e_x = end_x
-                ax.plot([s_x, e_x], [eq['level'], eq['level']], color='#9C27B0', linewidth=1.5, zorder=2)
-                ax.text(e_x, eq['level'], f" {eq['type']} ", fontsize=9, color='white',
-                    bbox=dict(facecolor='#9C27B0', edgecolor='none'), ha='right', va='bottom')
-            except: pass
-        bos = sd.get('bos')
-        if bos and isinstance(bos, dict) and 'level' in bos:
-            try:
-                ax.axhline(y=bos['level'], color=bos.get('color', '#00E676'), linestyle='-', linewidth=1.5, zorder=2)
-                ax.text(end_x, bos['level'], f" {bos.get('type', 'BOS')} ", fontsize=10, fontweight='bold',
-                    color='white', bbox=dict(facecolor=bos.get('color', '#00E676'), edgecolor='none'),
-                    ha='right', va='bottom')
-            except: pass
-        if sd.get('entry') is not None:
-            try:
-                tp_colors = ['#4CAF50', '#4CAF50', '#4CAF50', '#8BC34A', '#8BC34A', '#CDDC39', '#CDDC39']
-                lines = [("E", sd.get('entry'), '#FF9800'), ("SL", sd.get('sl'), '#F44336'),
-                    ("TP1", sd.get('tp1'), tp_colors[0]), ("TP2", sd.get('tp2'), tp_colors[1]),
-                    ("TP3", sd.get('tp3'), tp_colors[2]), ("TP4", sd.get('tp4'), tp_colors[3]),
-                    ("TP5", sd.get('tp5'), tp_colors[4]), ("TP6", sd.get('tp6'), tp_colors[5]),
-                    ("TP7", sd.get('tp7'), tp_colors[6])]
-                digits = sd.get('digits', 5)
-                for name, val, col in lines:
-                    if val is None: continue
-                    ax.axhline(y=val, color=col, linestyle='--', linewidth=1.2, zorder=2)
-                    ax.text(end_x, val, f" {name}: {val:.{digits}f} ", fontsize=9, color='white',
-                        bbox=dict(facecolor=col, edgecolor='none'), ha='right', va='bottom')
-            except: pass
+        # ناحیه قیمت سمت راست باریک‌تر: فونت و فاصله برچسب‌ها کاهش می‌یابد، نه عرض کندل‌ها.
+        ax.tick_params(axis="y", labelsize=6, pad=1, length=2)
+        ax.yaxis.set_label_position("right")
+        ax.yaxis.tick_right()
+        start_global = len(df) - len(plot_data)
+        last_x = len(plot_data) - 1
+        right_x = last_x + 5
+        ax.set_xlim(-1, right_x)
+
+        for ob in sd["obs"]:
+            x0 = ob["idx"] - start_global
+            if 0 <= x0 < len(plot_data):
+                low, high = ob["zone"]
+                color = "#2563eb" if ob["type"] == "Bullish" else "#6b7280"
+                ax.add_patch(patches.Rectangle((x0, low), right_x-x0, high-low,
+                    linewidth=0.9, edgecolor=color, facecolor=color, alpha=0.10, zorder=1))
+                ax.text(x0 + 1, (low+high)/2, f"{ob['type']} OB · {ob['status']}", fontsize=6,
+                    color=color, va="center", ha="left", zorder=4)
+        for fvg in sd["fvgs"]:
+            x0 = fvg["idx"] - start_global
+            if 0 <= x0 < len(plot_data):
+                low, high = fvg["zone"]
+                color = "#2563eb" if fvg["type"] == "Bullish" else "#6b7280"
+                ax.add_patch(patches.Rectangle((x0, low), right_x-x0, high-low,
+                    linewidth=0.7, linestyle="--", edgecolor=color, facecolor=color, alpha=0.08, zorder=1))
+                ax.text(x0 + 1, (low+high)/2, f"{fvg['type']} FVG · {fvg['status']}", fontsize=6,
+                    color=color, va="center", ha="left", zorder=4)
+        for eq in sd["eq_levels"]:
+            x0 = eq["start_idx"] + max(0, len(df) - 90 - start_global)
+            ax.plot([x0, right_x], [eq["level"], eq["level"]], color="#9333ea", linewidth=0.8, zorder=2)
+            ax.text(right_x-0.2, eq["level"], f"{eq['type']}", fontsize=6, color="white",
+                    bbox={"facecolor": "#9333ea", "edgecolor": "none"}, ha="right", va="bottom")
+        if sd.get("bos"):
+            b = sd["bos"]
+            ax.axhline(b["level"], color=b["color"], linewidth=1.0, linestyle=":", zorder=2)
+            ax.text(right_x-0.2, b["level"], f" {b['type']} ", fontsize=7, color="white",
+                    bbox={"facecolor": b["color"], "edgecolor": "none"}, ha="right", va="bottom")
         buf = io.BytesIO()
-        fig.savefig(buf, dpi=200, bbox_inches='tight', facecolor=fig.get_facecolor())
+        fig.savefig(buf, format="png", dpi=160, bbox_inches="tight", facecolor="white")
         buf.seek(0)
-        plt.close(fig)
         return buf
-    except Exception as e:
-        import traceback
-        print("Chart Err:", e)
-        print(traceback.format_exc())
-        try: plt.close('all')
-        except: pass
+    except Exception:
+        log.exception("Chart generation failed")
         return None
+    finally:
+        if fig is not None:
+            plt.close(fig)
 
-def generate_trade_chart(df, trade):
+
+# ============================================================
+# Backtest using the same closed-candle signal engine
+# ============================================================
+def timeframe_delta(tf):
+    return {"1m": timedelta(minutes=1), "5m": timedelta(minutes=5), "15m": timedelta(minutes=15),
+            "30m": timedelta(minutes=30), "1h": timedelta(hours=1), "4h": timedelta(hours=4),
+            "1d": timedelta(days=1)}[tf]
+
+
+def run_backtest(symbol, tf, months, strategy, user_id):
     try:
-        idx = trade['idx']
-        start_idx = max(0, idx - 20)
-        end_idx = min(len(df), idx + 40)
-        slice_df = df.iloc[start_idx:end_idx].copy()
-        entry_pos = idx - start_idx
-        mc = mpf.make_marketcolors(up='#3b82f6', down='#9ca3af', edge='inherit', wick='inherit')
-        s = mpf.make_mpf_style(marketcolors=mc, gridstyle='-', y_on_right=True, facecolor='white',
-            edgecolor='white', figcolor='white', gridcolor='#F0F0F0',
-            rc={'axes.labelcolor': 'black', 'xtick.color': 'black', 'ytick.color': 'black', 'font.size': 8})
-        fig, axes = mpf.plot(slice_df, type='candle', style=s, volume=False, returnfig=True, figsize=(8, 4))
-        ax = axes[0]
-        ax.set_xticklabels([])
-        end_x_pos = len(slice_df) - 1
-        ax.plot([entry_pos, end_x_pos], [trade['entry'], trade['entry']], color='#FF9800', linestyle='--', linewidth=1.5)
-        ax.plot([entry_pos, end_x_pos], [trade['sl'], trade['sl']], color='#F44336', linestyle='--', linewidth=1.5)
-        tp_colors = ['#4CAF50', '#4CAF50', '#4CAF50', '#8BC34A', '#8BC34A', '#CDDC39', '#CDDC39']
-        tps = [trade['tp1'], trade['tp2'], trade['tp3'], trade['tp4'], trade['tp5'], trade['tp6'], trade['tp7']]
-        for i, tp in enumerate(tps):
-            if tp:
-                ax.plot([entry_pos, end_x_pos], [tp, tp], color=tp_colors[i], linestyle='--', linewidth=1.0)
-        ax.plot([entry_pos, end_x_pos], [trade['exit'], trade['exit']], color='#2196F3', linestyle='-', linewidth=2.0)
-        buf = io.BytesIO()
-        fig.savefig(buf, dpi=150, bbox_inches='tight', facecolor=fig.get_facecolor())
-        buf.seek(0)
-        plt.close(fig)
-        return buf
-    except Exception as e:
-        print("Trade Chart Error:", e)
-        return None
-
-# ==========================================
-# بخش ۵: بک‌تست — نسخه اصلی (که کار می‌کرد)
-# ==========================================
-def calc_pips_signed(symbol, entry, exit_price, signal):
-    if "XAU" in symbol: multiplier = 10
-    elif "JPY" in symbol: multiplier = 100
-    else: multiplier = 10000
-    if signal == "BUY":
-        return (exit_price - entry) * multiplier
-    else:
-        return (entry - exit_price) * multiplier
-
-def run_backtest(symbol, tf, months, strategy, user_id, init_balance, risk_pct):
-    try:
-        days = 90 if months == 3 else 30
-        if tf == '5m': multiplier = 288
-        elif tf == '15m': multiplier = 96
-        elif tf == '30m': multiplier = 48
-        elif tf == '1h': multiplier = 24
-        elif tf == '4h': multiplier = 6
-        elif tf == '1d': multiplier = 1
-        else: multiplier = 24
-        limit = min((days * multiplier) + 500, 10000)
-        raw = bq.ohlc(symbol, interval=tf, limit=limit)
-        if not raw or len(raw) < 100: return None
-        df = pd.DataFrame(raw)
-        df.columns = [c.lower() for c in df.columns]
-        if 'time' in df.columns:
-            df = df.sort_values(by='time').reset_index(drop=True)
-            df['time'] = pd.to_datetime(df['time'])
-            df.set_index('time', inplace=True)
-        elif 'opentime' in df.columns:
-            df = df.sort_values(by='opentime').reset_index(drop=True)
-            df['opentime'] = pd.to_datetime(df['opentime'])
-            df.set_index('opentime', inplace=True)
-        df.rename(columns={'open': 'Open', 'high': 'High', 'low': 'Low', 'close': 'Close'}, inplace=True)
-        df['TR'] = np.maximum(df['High'] - df['Low'], np.maximum(abs(df['High'] - df['Close'].shift()), abs(df['Low'] - df['Close'].shift())))
-        df['ATR'] = df['TR'].rolling(window=14).mean()
-        df['EMA50'] = df['Close'].ewm(span=50, adjust=False).mean()
-        df['EMA200'] = df['Close'].ewm(span=200, adjust=False).mean()
-        df['Hour'] = df.index.hour
-        df['Date'] = df.index.date
-        asian_ranges = df[df['Hour'] < 7].groupby('Date').agg({'High': 'max', 'Low': 'min'})
-        df = df.join(asian_ranges, on='Date', rsuffix='_asian')
-        trades = []
+        # از سقف داده منبع تجاوز نمی‌کنیم؛ پوشش واقعی را با timestamp بررسی می‌کنیم.
+        df = fetch_ohlc(symbol, tf, MAX_DATA_LIMIT)
+        if not isinstance(df.index, pd.DatetimeIndex):
+            return "⚠️ منبع داده timestamp معتبر ندارد؛ بک‌تست تقویمی قابل تأیید نیست."
+        df = drop_incomplete_last_candle(df, tf)
+        end_time = df.index[-1]
+        start_required = end_time - pd.DateOffset(months=months)
+        actual_start = df.index[0]
+        if actual_start > start_required:
+            covered_days = max(0, (end_time - actual_start).total_seconds() / 86400)
+            return (f"⚠️ داده تاریخی کافی نیست.\n\nدرخواست: {months} ماه برای {symbol} ({tf})\n"
+                    f"پوشش واقعی داده Biquote: حدود {covered_days:.1f} روز\n"
+                    f"تعداد کندل دریافتی: {len(df)}\n\n"
+                    "Biquote برای هر تایم‌فریم فقط پنجره چرخشی محدودی نگه می‌دارد؛ برای بک‌تست این بازه به منبع آرشیوی نیاز است. آمار صفر یا ساختگی نمایش داده نمی‌شود.")
+        test_start_idx = int(df.index.searchsorted(start_required))
+        if test_start_idx < 220:
+            return (f"⚠️ تاریخچه پیش‌نیاز کافی نیست. برای گرم‌شدن EMA100 و ساختار بازار حدود ۲۲۰ کندل قبل از شروع بازه لازم است؛ "
+                    f"فقط {test_start_idx} کندل پیش‌نیاز در دسترس است.")
         settings = get_user_settings(user_id)
-        atr_mult = settings['atr_mult']
-        current_balance = init_balance
-        peak_balance = init_balance
-        max_dd = 0.0
-        skip_until_idx = 50
-        state = 0
-        sweep_dir = None
-        ob_zone = None
-        sweep_low_level = 0
-        sweep_high_level = 0
-        for i in range(50, len(df)-5):
-            if i < skip_until_idx: continue
-            close = df['Close'].iloc[i]
-            atr = df['ATR'].iloc[i]
-            ema50 = df['EMA50'].iloc[i]
-            ema200 = df['EMA200'].iloc[i]
-            if pd.isna(atr) or pd.isna(ema50) or pd.isna(ema200): continue
-            trend = "BULLISH" if ema50 > ema200 else "BEARISH"
-            if state == 0:
-                recent_high = df['High'].iloc[max(0, i-30):i].max()
-                recent_low = df['Low'].iloc[max(0, i-30):i].min()
-                a_high = df['High_asian'].iloc[i]
-                a_low = df['Low_asian'].iloc[i]
-                if strategy == "PROP":
-                    if trend == "BULLISH" and not pd.isna(a_low):
-                        if df['Low'].iloc[i] < a_low and close > a_low:
-                            state = 1; sweep_dir = "BULLISH"; sweep_low_level = df['Low'].iloc[i]
-                    elif trend == "BEARISH" and not pd.isna(a_high):
-                        if df['High'].iloc[i] > a_high and close < a_high:
-                            state = 1; sweep_dir = "BEARISH"; sweep_high_level = df['High'].iloc[i]
+        # دریافت تاریخچه مستقل 4H و 1H برای بازسازی MTF در هر نقطه بک‌تست؛
+        # استفاده از وضعیت فعلی بازار در گذشته باعث look-ahead می‌شد.
+        try:
+            mtf_4h = fetch_ohlc(symbol, "4h", MAX_DATA_LIMIT)
+            mtf_1h = fetch_ohlc(symbol, "1h", MAX_DATA_LIMIT)
+        except Exception as exc:
+            return f"⚠️ تاریخچه 4H/1H برای بک‌تست در دسترس نیست؛ نتیجه قابل اتکا تولید نمی‌شود: {exc}"
+        if not isinstance(mtf_4h.index, pd.DatetimeIndex) or not isinstance(mtf_1h.index, pd.DatetimeIndex):
+            return "⚠️ timestamp تاریخچه 4H/1H معتبر نیست؛ بک‌تست چندتایم‌فریمی متوقف شد."
+        wins = losses = unresolved = ambiguous = 0
+        total_r = 0.0
+        trades = []
+        # هر سیگنال با پنجره آینده حداکثر 20 کندل ارزیابی می‌شود.
+        i = max(220, test_start_idx)
+        last_exit = -1
+        while i < len(df) - 1:
+            if i <= last_exit:
+                i += 1
+                continue
+            hist = df.iloc[:i+1]
+            try:
+                signal_close_time = hist.index[-1] + timeframe_delta(tf)
+                mtf_at_signal = historical_mtf_context(mtf_4h, mtf_1h, signal_close_time)
+                if mtf_at_signal in ("UNAVAILABLE", "MIXED"):
+                    i += 1
+                    continue
+                sd = analyze_dataframe(hist, symbol, tf, strategy, settings, mtf=mtf_at_signal, drop_last=False)
+            except Exception:
+                i += 1
+                continue
+            if sd["signal"] not in ("BUY", "SELL"):
+                i += 1
+                continue
+            # ورود در Open کندل بعدی؛ از استفاده خوش‌بینانه از Close سیگنال جلوگیری می‌شود.
+            entry = float(df["Open"].iloc[i+1])
+            risk = float(settings.get("atr_mult", 1.5)) * float(sd["atr"])
+            if sd["signal"] == "BUY":
+                sl, tp = entry - risk, entry + 2*risk
+            else:
+                sl, tp = entry + risk, entry - 2*risk
+            if entry is None or sl is None or tp is None:
+                i += 1
+                continue
+            if risk <= 0:
+                i += 1
+                continue
+            outcome, exit_idx = "UNRESOLVED", None
+            for j in range(i+1, min(i+21, len(df))):
+                candle = df.iloc[j]
+                if sd["signal"] == "BUY":
+                    sl_hit, tp_hit = candle["Low"] <= sl, candle["High"] >= tp
                 else:
-                    if trend == "BULLISH":
-                        if df['Low'].iloc[i] < recent_low and close > recent_low:
-                            state = 1; sweep_dir = "BULLISH"; sweep_low_level = df['Low'].iloc[i]
-                    elif trend == "BEARISH":
-                        if df['High'].iloc[i] > recent_high and close < recent_high:
-                            state = 1; sweep_dir = "BEARISH"; sweep_high_level = df['High'].iloc[i]
-            elif state == 1:
-                if sweep_dir == "BULLISH":
-                    if close < sweep_low_level:
-                        state = 0
-                    else:
-                        recent_high = df['High'].iloc[max(0, i-30):i].max()
-                        if close > recent_high:
-                            state = 2
-                            for k in range(i-1, i-15, -1):
-                                if df['Close'].iloc[k] < df['Open'].iloc[k]:
-                                    ob_zone = (df['Low'].iloc[k], df['High'].iloc[k])
-                                    break
-                elif sweep_dir == "BEARISH":
-                    if close > sweep_high_level:
-                        state = 0
-                    else:
-                        recent_low = df['Low'].iloc[max(0, i-30):i].min()
-                        if close < recent_low:
-                            state = 2
-                            for k in range(i-1, i-15, -1):
-                                if df['Close'].iloc[k] > df['Open'].iloc[k]:
-                                    ob_zone = (df['Low'].iloc[k], df['High'].iloc[k])
-                                    break
-            elif state == 2:
-                if sweep_dir == "BULLISH" and ob_zone:
-                    if df['Low'].iloc[i] <= ob_zone[1] and close > ob_zone[0]:
-                        entry = close
-                        sl = ob_zone[0] - (0.2 if "XAU" in symbol else 0.0002)
-                        risk = abs(entry - sl)
-                        tp1, tp2, tp3, tp4, tp5, tp6, tp7 = [entry + (risk * x) for x in [2,3,4,5,6,7,8]]
-                        future = df.iloc[i:i+500]
-                        current_sl = sl
-                        max_tp = 0
-                        exit_price = entry
-                        exit_pos = len(future) - 1
-                        hit = False
-                        outcome = "Time Exit"
-                        for step in range(1, len(future)):
-                            row = future.iloc[step]
-                            if row['Low'] <= current_sl:
-                                exit_price = current_sl; exit_pos = step; hit = True
-                                outcome = "Breakeven" if (current_sl == entry and max_tp >= 2) else "SL"
-                                break
-                            if row['High'] >= tp7: max_tp=7; exit_price=tp7; exit_pos=step; outcome="TP7"; hit=True; break
-                            if row['High'] >= tp6: max_tp=max(max_tp,6)
-                            if row['High'] >= tp5: max_tp=max(max_tp,5)
-                            if row['High'] >= tp4: max_tp=max(max_tp,4)
-                            if row['High'] >= tp3: max_tp=max(max_tp,3)
-                            if row['High'] >= tp2: max_tp=max(max_tp,2); current_sl = entry
-                            if row['High'] >= tp1: max_tp=max(max_tp,1)
-                        if not hit:
-                            if max_tp > 0:
-                                exit_price = [0, tp1, tp2, tp3, tp4, tp5, tp6, tp7][max_tp]
-                                outcome = f"TP{max_tp}"
-                            else:
-                                exit_price = future.iloc[-1]['Close']
-                                outcome = "Time Exit"
-                        skip_until_idx = i + exit_pos + 1
-                        state = 0
-                        pips = calc_pips_signed(symbol, entry, exit_price, "BUY")
-                        sl_pips = calc_pips_signed(symbol, entry, sl, "BUY")
-                        if sl_pips == 0: sl_pips = 1
-                        risk_amount = current_balance * (risk_pct / 100)
-                        lot = risk_amount / (abs(sl_pips) * 10) if sl_pips != 0 else 0
-                        profit_usd = (pips / abs(sl_pips)) * risk_amount
-                        current_balance += profit_usd
-                        if current_balance > peak_balance: peak_balance = current_balance
-                        dd = (peak_balance - current_balance) / peak_balance * 100
-                        if dd > max_dd: max_dd = dd
-                        trades.append({
-                            "idx": i, "date": df.index[i-1].strftime("%Y-%m-%d %H:%M"),
-                            "signal": "BUY", "entry": entry, "sl": sl, 
-                            "tp1": tp1, "tp2": tp2, "tp3": tp3, "tp4": tp4, "tp5": tp5, "tp6": tp6, "tp7": tp7,
-                            "exit": exit_price, "outcome": outcome, "pips": pips, "reason": "Sweep + BOS + OB",
-                            "lot": lot, "profit_usd": profit_usd
-                        })
-                elif sweep_dir == "BEARISH" and ob_zone:
-                    if df['High'].iloc[i] >= ob_zone[0] and close < ob_zone[1]:
-                        entry = close
-                        sl = ob_zone[1] + (0.2 if "XAU" in symbol else 0.0002)
-                        risk = abs(entry - sl)
-                        tp1, tp2, tp3, tp4, tp5, tp6, tp7 = [entry - (risk * x) for x in [2,3,4,5,6,7,8]]
-                        future = df.iloc[i:i+500]
-                        current_sl = sl
-                        max_tp = 0
-                        exit_price = entry
-                        exit_pos = len(future) - 1
-                        hit = False
-                        outcome = "Time Exit"
-                        for step in range(1, len(future)):
-                            row = future.iloc[step]
-                            if row['High'] >= current_sl:
-                                exit_price = current_sl; exit_pos = step; hit = True
-                                outcome = "Breakeven" if (current_sl == entry and max_tp >= 2) else "SL"
-                                break
-                            if row['Low'] <= tp7: max_tp=7; exit_price=tp7; exit_pos=step; outcome="TP7"; hit=True; break
-                            if row['Low'] <= tp6: max_tp=max(max_tp,6)
-                            if row['Low'] <= tp5: max_tp=max(max_tp,5)
-                            if row['Low'] <= tp4: max_tp=max(max_tp,4)
-                            if row['Low'] <= tp3: max_tp=max(max_tp,3)
-                            if row['Low'] <= tp2: max_tp=max(max_tp,2); current_sl = entry
-                            if row['Low'] <= tp1: max_tp=max(max_tp,1)
-                        if not hit:
-                            if max_tp > 0:
-                                exit_price = [0, tp1, tp2, tp3, tp4, tp5, tp6, tp7][max_tp]
-                                outcome = f"TP{max_tp}"
-                            else:
-                                exit_price = future.iloc[-1]['Close']
-                                outcome = "Time Exit"
-                        skip_until_idx = i + exit_pos + 1
-                        state = 0
-                        pips = calc_pips_signed(symbol, entry, exit_price, "SELL")
-                        sl_pips = calc_pips_signed(symbol, entry, sl, "SELL")
-                        if sl_pips == 0: sl_pips = 1
-                        risk_amount = current_balance * (risk_pct / 100)
-                        lot = risk_amount / (abs(sl_pips) * 10) if sl_pips != 0 else 0
-                        profit_usd = (pips / abs(sl_pips)) * risk_amount
-                        current_balance += profit_usd
-                        if current_balance > peak_balance: peak_balance = current_balance
-                        dd = (peak_balance - current_balance) / peak_balance * 100
-                        if dd > max_dd: max_dd = dd
-                        trades.append({
-                            "idx": i, "date": df.index[i-1].strftime("%Y-%m-%d %H:%M"),
-                            "signal": "SELL", "entry": entry, "sl": sl, 
-                            "tp1": tp1, "tp2": tp2, "tp3": tp3, "tp4": tp4, "tp5": tp5, "tp6": tp6, "tp7": tp7,
-                            "exit": exit_price, "outcome": outcome, "pips": pips, "reason": "Sweep + BOS + OB",
-                            "lot": lot, "profit_usd": profit_usd
-                        })
-        wins = sum(1 for t in trades if "TP" in t['outcome'])
-        losses = sum(1 for t in trades if t['outcome'] == "SL")
-        total_pips = sum(t['pips'] for t in trades)
-        total = len(trades)
-        win_rate = (wins / total * 100) if total > 0 else 0
-        summary = f"🧪 **گزارش بک‌تست {symbol} ({tf}) - {months} ماه**\n"
-        summary += f"⚙️ **استراتژی:** {strategy}\n"
-        summary += f"💰 **سرمایه اولیه:** `${init_balance}`\n"
-        summary += f"💵 **سرمایه نهایی:** `${current_balance:.2f}`\n"
-        summary += f"📉 **حداکثر افت (Max DD):** `{max_dd:.1f}%`\n"
-        summary += f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        summary += f"📊 کل معاملات: {total}\n"
-        summary += f"✅ برد: {wins}\n"
-        summary += f"❌ باخت: {losses}\n"
-        summary += f"📈 وین‌ریت: {win_rate:.1f}%\n"
-        summary += f"💰 مجموع پیپ: {total_pips:.1f}"
-        return {"trades": trades, "df": df, "summary": summary}
-    except Exception as e:
-        return {"error": str(e)}
+                    sl_hit, tp_hit = candle["High"] >= sl, candle["Low"] <= tp
+                if sl_hit and tp_hit:
+                    outcome = "AMBIGUOUS_SL_FIRST"  # در یک کندل ترتیب مشخص نیست؛ محافظه‌کارانه باخت
+                    exit_idx = j
+                    break
+                if sl_hit:
+                    outcome, exit_idx = "LOSS", j
+                    break
+                if tp_hit:
+                    outcome, exit_idx = "WIN", j
+                    break
+            if outcome == "WIN":
+                wins += 1; total_r += 2.0
+            elif outcome == "LOSS":
+                losses += 1; total_r -= 1.0
+            elif outcome == "AMBIGUOUS_SL_FIRST":
+                ambiguous += 1; losses += 1; total_r -= 1.0
+            else:
+                unresolved += 1
+            trades.append((sd["asof"], outcome, sd["score"]))
+            last_exit = exit_idx if exit_idx is not None else min(i+20, len(df)-1)
+            i = last_exit + 1
+        closed = wins + losses
+        win_rate = wins / closed * 100 if closed else 0.0
+        return (f"🧪 گزارش بک‌تست {symbol} | {tf} | {months} ماه\n\n"
+                f"کندل‌های بررسی‌شده: {len(df)}\nمعاملات صادرشده: {len(trades)}\n"
+                f"معاملات بسته‌شده: {closed}\n✅ برد: {wins}\n❌ باخت: {losses}\n"
+                f"⚠️ برخورد هم‌زمان SL/TP (با فرض SL): {ambiguous}\n⏳ بدون نتیجه در افق ۲۰ کندل: {unresolved}\n"
+                f"📈 Win Rate معاملات بسته‌شده: {win_rate:.1f}%\n"
+                f"📐 بازده خالص: {total_r:.1f}R\n\n"
+                "توضیح: امتیاز ستاپ احتمال برد نیست. هزینه معامله، اسپرد، کمیسیون و لغزش قیمت در این نسخه لحاظ نشده‌اند؛ بنابراین نتیجه، بک‌تست اولیه است نه عملکرد تضمین‌شده.")
+    except Exception as exc:
+        log.exception("Backtest failed")
+        return f"❌ خطا در بک‌تست: {exc}"
 
-# ==========================================
-# بخش ۶: رابط کاربری
-# ==========================================
+
+# ============================================================
+# Telegram message / menus
+# ============================================================
+def generate_message(sd):
+    digits = sd["digits"]
+    fmt = lambda x: f"{x:.{digits}f}" if x is not None else "---"
+    lines = [f"📊 تحلیل {sd['symbol']} | {sd['tf']} | {sd['strategy']}",
+             f"زمان کندل بسته‌شده: {sd['asof']}", f"روند تایم‌فریم: {sd['trend']}",
+             f"هم‌جهتی تایم‌فریم‌های 4H و 1H: {sd['mtf']}", f"ساختار: {sd['bos']['type'] if sd['bos'] else 'بدون شکست تازه معتبر'}",
+             f"ناحیه قیمت: {sd['pd_zone']}", f"امتیاز هم‌خوانی شواهد: {sd['score']}/100",
+             "⚠️ امتیاز، احتمال برد نیست.", "", "دلایل و شواهد:"]
+    lines.extend([f"• {r}" for r in sd["reasons"]] or ["• شواهد کافی وجود ندارد"])
+    lines += ["", f"سیگنال: {sd['signal']}"]
+    if sd["entry"] is not None:
+        lines += [f"Entry: {fmt(sd['entry'])}", f"SL: {fmt(sd['sl'])}",
+                  f"TP1 (2R): {fmt(sd['tp1'])}", f"TP2 (3R): {fmt(sd['tp2'])}", f"TP3 (4R): {fmt(sd['tp3'])}"]
+    return "\n".join(lines)
+
+
 def get_main_keyboard():
     return ReplyKeyboardMarkup([[KeyboardButton("🏠 منوی اصلی")]], resize_keyboard=True, is_persistent=True)
 
-def generate_message(sd):
-    tf_fa = {"1m": "۱ دقیقه", "5m": "۵ دقیقه", "15m": "۱۵ دقیقه", "30m": "۳۰ دقیقه", "1h": "۱ ساعت", "4h": "۴ ساعت", "1d": "روزانه"}
-    msg = f"🏛 **تحلیل {sd['symbol']} | {tf_fa.get(sd['tf'], sd['tf'])}**\n⚙️ **استراتژی:** {sd['strategy']}\n━━━━━━━━━━━━━━━━━━━━━━\n"
-    msg += f"💵 قیمت فعلی: `{sd['current_price']:.{sd['digits']}f}`\n"
-    msg += f"📈 روند {sd['tf']}: {sd['trend']}\n🧭 روند 4h (MTF): {sd['trend']}\n"
-    msg += f"🔹 ساختار: {sd['signal']}\n⚖️ ناحیه: PREMIUM\n\n"
-    msg += f"🧠 **امتیاز ستاپ:** `{sd['score']} / 10`\n📋 **دلایل ورود:**\n"
-    for r in sd['reasons']: msg += f"  ✅ {r}\n"
-    msg += f"━━━━━━━━━━━━━━━━━━━━━━\n🚦 **سیگنال:** {sd['signal']}\n"
-    if sd['entry']:
-        msg += f"📍 Entry: `{sd['entry']:.{sd['digits']}f}`\n🛑 SL: `{sd['sl']:.{sd['digits']}f}`\n"
-        msg += f"🎯 TP1: `{sd['tp1']:.{sd['digits']}f}` | TP2: `{sd['tp2']:.{sd['digits']}f}` | TP3: `{sd['tp3']:.{sd['digits']}f}`\n"
-        msg += f"🎯 TP4: `{sd['tp4']:.{sd['digits']}f}` | TP5: `{sd['tp5']:.{sd['digits']}f}`\n"
-        msg += f"🎯 TP6: `{sd['tp6']:.{sd['digits']}f}` | TP7: `{sd['tp7']:.{sd['digits']}f}`"
-    return msg
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data['state'] = None
-    text = "👑 **ترمینال افسانه‌ای (God-Tier)**\n\nبه سیستم تحلیل و ژورنال خود خوش آمدید."
-    keyboard = [
-        [InlineKeyboardButton("📊 تحلیل بازار", callback_data="menu_analyze")],
-        [InlineKeyboardButton("📂 ژورنال (Journal)", callback_data="menu_journal"), InlineKeyboardButton("⚙️ تنظیمات", callback_data="menu_settings")],
-        [InlineKeyboardButton("🧪 بک‌تست خودکار", callback_data="menu_backtest"), InlineKeyboardButton("📅 تقویم اقتصادی", callback_data="menu_calendar")],
-        [InlineKeyboardButton("💼 ماشین‌حساب ریسک", callback_data="calc_risk")],
-        [InlineKeyboardButton("📚 راهنما", callback_data="menu_help")]
-    ]
+    text = "📈 سیستم تحلیل بازار و مدیریت معاملات\n\nتحلیل تکنیکال، سیگنال، بک‌تست و ژورنال"
+    keyboard = [[InlineKeyboardButton("📊 تحلیل بازار", callback_data="menu_analyze")],
+                [InlineKeyboardButton("📂 ژورنال", callback_data="menu_journal"), InlineKeyboardButton("⚙️ تنظیمات", callback_data="menu_settings")],
+                [InlineKeyboardButton("🧪 بک‌تست", callback_data="menu_backtest"), InlineKeyboardButton("📅 تقویم اقتصادی", callback_data="menu_calendar")],
+                [InlineKeyboardButton("📚 راهنما", callback_data="menu_help")]]
     if update.message:
-        await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
-        await update.message.reply_text("دکمه منو در پایین صفحه همیشه در دسترس است 👇", reply_markup=get_main_keyboard())
+        await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
+        await update.message.reply_text("منوی اصلی", reply_markup=get_main_keyboard())
     else:
-        await update.callback_query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
+        await update.callback_query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
 
-async def show_bt_details(query, context, page):
-    bt_data = context.user_data.get('bt_data')
-    if not bt_data or not bt_data.get('trades'):
-        await query.message.edit_text("❌ معامله‌ای برای نمایش وجود ندارد.")
-        return
-    trades = bt_data['trades']
-    df = bt_data['df']
-    per_page = 2
-    start_idx = page * per_page
-    end_idx = min(start_idx + per_page, len(trades))
-    if start_idx >= len(trades): return
-    msg = f"📋 **جزئیات معاملات (صفحه {page + 1})**\n\n"
-    for i in range(start_idx, end_idx):
-        t = trades[i]
-        emoji = "🟢" if "TP" in t['outcome'] else "🔴"
-        if t['outcome'] == "Time Exit": emoji = "⚪"
-        if t['outcome'] == "Breakeven": emoji = "⚖️"
-        msg += f"{emoji} **{t['date']} | {t['signal']}**\n"
-        msg += f"📌 دلیل: {t['reason']}\n"
-        msg += f"📍 E: `{t['entry']:.5f}` | SL: `{t['sl']:.5f}`\n"
-        msg += f"🏁 خروج: {t['outcome']} ({t['exit']:.5f})\n"
-        msg += f"💰 سود: `${t['profit_usd']:.2f}` (لوت: {t['lot']:.2f})\n"
-        msg += "➖➖➖➖➖➖\n"
-    kb = []
-    nav_buttons = []
-    if page > 0:
-        nav_buttons.append(InlineKeyboardButton("⬅️ صفحه قبل", callback_data=f"btpage_{page-1}"))
-    if end_idx < len(trades):
-        nav_buttons.append(InlineKeyboardButton("صفحه بعد ➡️", callback_data=f"btpage_{page+1}"))
-    if nav_buttons: kb.append(nav_buttons)
-    kb.append([InlineKeyboardButton("🔙 بازگشت به آمار", callback_data="menu_backtest")])
-    try:
-        await query.message.edit_text(msg, reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
-        for i in range(start_idx, end_idx):
-            t = trades[i]
-            chart_buf = generate_trade_chart(df, t)
-            if chart_buf:
-                caption = f"📈 {t['signal']} | {t['outcome']} | Pips: {t['pips']:.1f}"
-                await context.bot.send_photo(chat_id=query.message.chat_id, photo=chart_buf, caption=caption)
-    except Exception as e:
-        print("Send Details Err:", e)
 
 async def show_settings(query, user_id):
     st = get_user_settings(user_id)
-    scan_status = 'روشن 🟢' if st['auto_scan'] else 'خاموش 🔴'
-    dxy_status = 'روشن 🟢' if st['dxy_filter'] else 'خاموش 🔴'
-    text = "⚙️ **تنظیمات ربات**\n\n"
-    text += f"🔔 اسکنر خودکار: {scan_status}\n"
-    text += f"⏱ بازه اسکن: {st['scan_interval']} دقیقه\n"
-    text += f"⏳ تایم‌فریم اسکن: {st['scan_tf']}\n"
-    text += f"💵 فیلتر DXY: {dxy_status}\n"
-    kb = [
-        [InlineKeyboardButton(f"تغییر اسکنر به: {'خاموش' if st['auto_scan'] else 'روشن'}", callback_data="tog_scan")],
-        [InlineKeyboardButton(f"تغییر فیلتر DXY به: {'خاموش' if st['dxy_filter'] else 'روشن'}", callback_data="tog_dxy")],
-        [InlineKeyboardButton("تنظیم بازه اسکن", callback_data="set_int")],
-        [InlineKeyboardButton("تنظیم تایم‌فریم اسکن", callback_data="set_tf")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_main")]
-    ]
-    try: await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
-    except: pass
+    text = (f"⚙️ تنظیمات\n\nاسکنر: {'روشن' if st['auto_scan'] else 'خاموش'}\n"
+            f"بازه اسکن: {st['scan_interval']} دقیقه\nتایم‌فریم اسکن: {st['scan_tf']}\n"
+            f"ضریب ATR حد ضرر: {st['atr_mult']}\n")
+    kb = [[InlineKeyboardButton(f"اسکنر {'خاموش' if st['auto_scan'] else 'روشن'}", callback_data="tog_scan")],
+          [InlineKeyboardButton("بازه اسکن", callback_data="set_int"), InlineKeyboardButton("تایم‌فریم اسکن", callback_data="set_tf")],
+          [InlineKeyboardButton("ضریب ATR", callback_data="set_atr")],
+          [InlineKeyboardButton("بازگشت", callback_data="menu_main")]]
+    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb))
 
-async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if query: await query.answer()
-    data = query.data if query else ""
-    user_id = update.effective_user.id
-    if not data.startswith("bt") and not data.startswith("calc"):
-        if context.user_data.get('state') and not context.user_data['state'].startswith('bt') and not context.user_data['state'].startswith('calc'):
-            context.user_data['state'] = None
-    if data == "menu_analyze":
-        keyboard = [
-            [InlineKeyboardButton("XAU/USD 🥇", callback_data="sym_XAUUSD"), InlineKeyboardButton("EUR/USD 🇪🇺", callback_data="sym_EURUSD")],
-            [InlineKeyboardButton("GBP/USD 🇬🇧", callback_data="sym_GBPUSD"), InlineKeyboardButton("AUD/USD 🇦🇺", callback_data="sym_AUDUSD")],
-            [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_main")]
-        ]
-        await query.message.edit_text("💎 **جفت‌ارز:**", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
-    elif data == "menu_main":
-        await start(update, context)
-    elif data == "menu_calendar":
-        msg = get_economic_calendar()
-        await query.message.edit_text(msg, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="menu_main")]]), parse_mode='Markdown')
-    elif data == "menu_help":
-        text = "📚 **راهنمای ربات:**\n\n"
-        text += "🔹 **تحلیل:** جفت‌ارز و تایم‌فریم را انتخاب کنید.\n"
-        text += "🔹 **بک‌تست:** جفت‌ارز، تایم‌فریم، استراتژی، سرمایه و ریسک را انتخاب کنید.\n"
-        text += "🔹 **ژورنال:** سیگنال‌ها را ثبت و مدیریت کنید.\n"
-        text += "🔹 **ماشین‌حساب:** حجم دقیق لات را بر اساس ریسک محاسبه کنید."
-        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="menu_main")]]), parse_mode='Markdown')
-    elif data == "calc_risk":
-        context.user_data['state'] = 'calc_balance'
-        await query.message.edit_text("💼 **ماشین‌حساب مدیریت ریسک**\n\nلطفاً **موجودی حساب** خود را به دلار وارد کنید (مثلاً `1000`):", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 انصراف", callback_data="menu_main")]]))
-    elif data == "menu_backtest":
-        keyboard = [
-            [InlineKeyboardButton("XAU/USD 🥇", callback_data="bt_XAUUSD"), InlineKeyboardButton("EUR/USD 🇪🇺", callback_data="bt_EURUSD")],
-            [InlineKeyboardButton("GBP/USD 🇬🇧", callback_data="bt_GBPUSD"), InlineKeyboardButton("AUD/USD 🇦🇺", callback_data="bt_AUDUSD")],
-            [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_main")]
-        ]
-        await query.message.edit_text("🧪 **بک‌تست خودکار**\nجفت‌ارز را انتخاب کنید:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
-    elif data.startswith("bt_"):
-        symbol = data.split("_")[1]
-        context.user_data['bt_sym'] = symbol
-        kb = [
-            [InlineKeyboardButton("5m", callback_data=f"btm_{symbol}_5m"), InlineKeyboardButton("15m", callback_data=f"btm_{symbol}_15m"), InlineKeyboardButton("30m", callback_data=f"btm_{symbol}_30m")],
-            [InlineKeyboardButton("1h", callback_data=f"btm_{symbol}_1h"), InlineKeyboardButton("4h", callback_data=f"btm_{symbol}_4h"), InlineKeyboardButton("1d", callback_data=f"btm_{symbol}_1d")],
-            [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_backtest")]
-        ]
-        await query.message.edit_text(f"⏳ تایم‌فریم برای {symbol}:", reply_markup=InlineKeyboardMarkup(kb))
-    elif data.startswith("btm_"):
-        parts = data.split("_")
-        symbol, tf = parts[1], parts[2]
-        context.user_data['bt_tf'] = tf
-        kb = [
-            [InlineKeyboardButton("⚡ ICT", callback_data=f"bts_{symbol}_{tf}_ICT"), InlineKeyboardButton("🏛 SMC", callback_data=f"bts_{symbol}_{tf}_SMC")],
-            [InlineKeyboardButton("👑 ترکیبی", callback_data=f"bts_{symbol}_{tf}_COMBINED"), InlineKeyboardButton("🏦 پراپ", callback_data=f"bts_{symbol}_{tf}_PROP")],
-            [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_backtest")]
-        ]
-        await query.message.edit_text(f"⚙️ **استراتژی برای بک‌تست {symbol} ({tf}):**", reply_markup=InlineKeyboardMarkup(kb))
-    elif data.startswith("bts_"):
-        parts = data.split("_")
-        symbol, tf, strat = parts[1], parts[2], parts[3]
-        context.user_data['bt_strat'] = strat
-        if tf == '5m':
-            kb = [[InlineKeyboardButton("۱ ماه گذشته", callback_data=f"btp_{symbol}_{tf}_{strat}_1")],
-                  [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_backtest")]]
-            await query.message.edit_text(f"📅 بازه زمانی بک‌تست برای {symbol} ({tf}):\n(برای تایم ۵ دقیقه، حداکثر ۱ ماه مجاز است)", reply_markup=InlineKeyboardMarkup(kb))
-        else:
-            kb = [[InlineKeyboardButton("۱ ماه گذشته", callback_data=f"btp_{symbol}_{tf}_{strat}_1"),
-                   InlineKeyboardButton("۳ ماه گذشته", callback_data=f"btp_{symbol}_{tf}_{strat}_3")],
-                  [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_backtest")]]
-            await query.message.edit_text(f"📅 بازه زمانی بک‌تست برای {symbol} ({tf}):", reply_markup=InlineKeyboardMarkup(kb))
-    elif data.startswith("btp_"):
-        parts = data.split("_")
-        context.user_data['bt_months'] = int(parts[4])
-        context.user_data['state'] = 'bt_balance'
-        await query.message.edit_text("💰 لطفاً **سرمایه اولیه** خود را به دلار وارد کنید (مثلاً `200`):", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 انصراف", callback_data="menu_backtest")]]))
-    elif data.startswith("btdetails_"):
-        page = int(data.split("_")[1])
-        await show_bt_details(query, context, page)
-    elif data.startswith("btpage_"):
-        page = int(data.split("_")[1])
-        await show_bt_details(query, context, page)
-    elif data == "menu_journal":
-        conn = sqlite3.connect('bot_data.db', timeout=10)
-        c = conn.cursor()
-        c.execute("SELECT COUNT(*) FROM journal WHERE user_id=? AND status='Win'", (user_id,))
-        wins = c.fetchone()[0]
-        c.execute("SELECT COUNT(*) FROM journal WHERE user_id=? AND status='Loss'", (user_id,))
-        losses = c.fetchone()[0]
-        c.execute("SELECT id, date, symbol, tf, signal, status FROM journal WHERE user_id=? ORDER BY id DESC LIMIT 5", (user_id,))
-        rows = c.fetchall()
-        conn.close()
-        total = wins + losses
-        win_rate = (wins / total * 100) if total > 0 else 0
-        text = f"📂 **Trading Journal**\n\n🏆 Wins: {wins} | ❌ Losses: {losses}\n📈 Win Rate: {win_rate:.1f}%\n━━━━━━━━━━━━━━\n"
-        keyboard = []
-        for r in rows:
-            emoji = "⏳" if r[5]=="Pending" else ("✅" if r[5]=="Win" else ("❌" if r[5]=="Loss" else "⚖️"))
-            keyboard.append([InlineKeyboardButton(f"{emoji} {r[1]} | {r[2]} {r[3]} ({r[4]})", callback_data=f"jrnl_{r[0]}")])
-        keyboard.append([InlineKeyboardButton("🔙 Back to Menu", callback_data="menu_main")])
-        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
-    elif data.startswith("jrnl_"):
-        j_id = int(data.split("_")[1])
-        conn = sqlite3.connect('bot_data.db', timeout=10)
-        c = conn.cursor()
-        c.execute("SELECT * FROM journal WHERE id=?", (j_id,))
-        item = c.fetchone()
-        conn.close()
-        if not item: return
-        text = f"📝 **Signal Details #{j_id}**\n\n💎 {item[3]} | {item[4]} | {item[5]}\n🚦 {item[6]}\n"
-        if item[6] != "WAIT (منتظر بمانید)": text += f"📍 E:{item[7]:.5f} | SL:{item[8]:.5f}\n🎯 TP1:{item[9]:.5f} | TP2:{item[10]:.5f}\n"
-        text += f"📊 Status: {item[12]}\n📝 Note: {item[13] if item[13] else '-'}\n"
-        keyboard = [
-            [InlineKeyboardButton("✅ Win", callback_data=f"jstat_{j_id}_Win"), InlineKeyboardButton("❌ Loss", callback_data=f"jstat_{j_id}_Loss")],
-            [InlineKeyboardButton("⚖️ BE", callback_data=f"jstat_{j_id}_BE"), InlineKeyboardButton("📝 Note", callback_data=f"jnote_{j_id}")],
-            [InlineKeyboardButton("📷 Add Photo", callback_data=f"jphoto_{j_id}"), InlineKeyboardButton("🗑 Delete", callback_data=f"jdel_{j_id}")],
-            [InlineKeyboardButton("🔙 Back", callback_data="menu_journal")]
-        ]
-        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
-    elif data.startswith("jstat_"):
-        parts = data.split("_")
-        j_id, status = int(parts[1]), parts[2]
-        conn = sqlite3.connect('bot_data.db', timeout=10)
-        conn.execute("UPDATE journal SET status=? WHERE id=?", (status, j_id))
-        conn.commit(); conn.close()
-        await menu_handler(update, context)
-    elif data.startswith("jdel_"):
-        j_id = int(data.split("_")[1])
-        conn = sqlite3.connect('bot_data.db', timeout=10)
-        conn.execute("DELETE FROM journal WHERE id=?", (j_id,))
-        conn.commit(); conn.close()
-        await menu_handler(update, context)
-    elif data.startswith("jnote_"):
-        context.user_data['note_j_id'] = int(data.split("_")[1])
-        await query.message.edit_text("📝 Please type your note:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="menu_journal")]]))
-    elif data.startswith("jphoto_"):
-        context.user_data['photo_j_id'] = int(data.split("_")[1])
-        await query.message.edit_text("📷 Please send the chart photo:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="menu_journal")]]))
-    elif data == "menu_settings":
-        await show_settings(query, user_id)
-    elif data == "tog_scan":
-        st = get_user_settings(user_id)
-        update_user_setting(user_id, 'auto_scan', 0 if st['auto_scan'] else 1)
-        await show_settings(query, user_id)
-    elif data == "tog_dxy":
-        st = get_user_settings(user_id)
-        update_user_setting(user_id, 'dxy_filter', 0 if st['dxy_filter'] else 1)
-        await show_settings(query, user_id)
-    elif data == "set_int":
-        st = get_user_settings(user_id)
-        i_15 = "✅ 15 دقیقه" if st['scan_interval'] == 15 else "15 دقیقه"
-        i_30 = "✅ 30 دقیقه" if st['scan_interval'] == 30 else "30 دقیقه"
-        i_60 = "✅ 60 دقیقه" if st['scan_interval'] == 60 else "60 دقیقه"
-        kb = [[InlineKeyboardButton(i_15, callback_data="int_15"), InlineKeyboardButton(i_30, callback_data="int_30"), InlineKeyboardButton(i_60, callback_data="int_60")],
-              [InlineKeyboardButton("🔙 بازگشت به تنظیمات", callback_data="menu_settings")]]
-        await query.message.edit_text("⏱ بازه زمانی اسکن را انتخاب کنید:", reply_markup=InlineKeyboardMarkup(kb))
-    elif data.startswith("int_"):
-        update_user_setting(user_id, 'scan_interval', int(data.split("_")[1]))
-        await show_settings(query, user_id)
-    elif data == "set_tf":
-        st = get_user_settings(user_id)
-        t_15 = "✅ 15m" if st['scan_tf'] == '15m' else "15m"
-        t_1h = "✅ 1h" if st['scan_tf'] == '1h' else "1h"
-        t_4h = "✅ 4h" if st['scan_tf'] == '4h' else "4h"
-        kb = [[InlineKeyboardButton(t_15, callback_data="stf_15m"), InlineKeyboardButton(t_1h, callback_data="stf_1h"), InlineKeyboardButton(t_4h, callback_data="stf_4h")],
-              [InlineKeyboardButton("🔙 بازگشت به تنظیمات", callback_data="menu_settings")]]
-        await query.message.edit_text("⏳ تایم‌فریم اسکن را انتخاب کنید:", reply_markup=InlineKeyboardMarkup(kb))
-    elif data.startswith("stf_"):
-        update_user_setting(user_id, 'scan_tf', data.split("_")[1])
-        await show_settings(query, user_id)
-    elif data.startswith("sym_"):
-        context.user_data['symbol'] = data.replace("sym_", "")
-        await show_timeframe_menu(query, context.user_data['symbol'])
-    elif data.startswith("tf_"):
-        parts = data.split("_")
-        await show_strategy_menu(query, parts[1], parts[2])
-    elif data.startswith("strat_"):
-        parts = data.split("_")
-        symbol, tf, strat = parts[1], parts[2], parts[3]
-        await query.message.edit_text(f"⏳ در حال تحلیل {symbol} در {tf} با استراتژی {strat}...")
-        df, sd, err = analyze_market(symbol, tf, strat, user_id)
-        if err:
-            await query.message.edit_text(f"❌ Error: {err}")
-            return
-        msg = generate_message(sd)
-        await query.message.reply_text(msg, parse_mode='Markdown')
-        chart = generate_chart(df, sd)
-        if chart:
-            await query.message.reply_photo(photo=chart)
-        context.user_data['last_signal'] = sd
-        kb = [
-            [InlineKeyboardButton("📝 ثبت در ژورنال", callback_data="save_jrnl")],
-            [InlineKeyboardButton("⏱ تغییر تایم‌فریم", callback_data=f"back_tf_{symbol}"), InlineKeyboardButton("💱 تغییر جفت‌ارز", callback_data="menu_analyze")],
-            [InlineKeyboardButton("🏠 منوی اصلی", callback_data="menu_main")]
-        ]
-        await query.message.reply_text("🔄 **عملیات بعدی:**", reply_markup=InlineKeyboardMarkup(kb))
-        await query.delete_message()
-    elif data == "save_jrnl":
-        sd = context.user_data.get('last_signal')
-        if sd:
-            conn = sqlite3.connect('bot_data.db', timeout=10)
-            c = conn.cursor()
-            c.execute("INSERT INTO journal (user_id, date, symbol, tf, strategy, signal, entry, sl, tp1, tp2, tp3, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                      (user_id, datetime.now().strftime("%Y-%m-%d %H:%M"), sd['symbol'], sd['tf'], sd['strategy'], sd['signal'], sd['entry'], sd['sl'], sd['tp1'], sd['tp2'], sd['tp3'], "Pending"))
-            conn.commit(); conn.close()
-            await query.answer("✅ در ژورنال ذخیره شد!")
-    elif data.startswith("back_tf_"):
-        await show_timeframe_menu(query, data.replace("back_tf_", ""))
+
+async def show_symbol_menu(query, prefix):
+    buttons = []
+    for i in range(0, len(SYMBOLS), 2):
+        buttons.append([InlineKeyboardButton(SYMBOLS[j], callback_data=f"{prefix}_{SYMBOLS[j]}") for j in range(i, min(i+2, len(SYMBOLS)))])
+    buttons.append([InlineKeyboardButton("بازگشت", callback_data="menu_main")])
+    await query.edit_message_text("نماد را انتخاب کنید:", reply_markup=InlineKeyboardMarkup(buttons))
+
 
 async def show_timeframe_menu(query, symbol):
-    kb = [
-        [InlineKeyboardButton("1m", callback_data=f"tf_{symbol}_1m"), InlineKeyboardButton("5m", callback_data=f"tf_{symbol}_5m"), InlineKeyboardButton("15m", callback_data=f"tf_{symbol}_15m")],
-        [InlineKeyboardButton("30m", callback_data=f"tf_{symbol}_30m"), InlineKeyboardButton("1h", callback_data=f"tf_{symbol}_1h"), InlineKeyboardButton("4h", callback_data=f"tf_{symbol}_4h")],
-        [InlineKeyboardButton("1D", callback_data=f"tf_{symbol}_1d")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_analyze")]
-    ]
-    await query.message.edit_text(f"⏱ **تایم‌فریم برای {symbol}:**", reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
+    kb = []
+    for i in range(0, len(TIMEFRAMES), 3):
+        kb.append([InlineKeyboardButton(tf, callback_data=f"tf_{symbol}_{tf}") for tf in TIMEFRAMES[i:i+3]])
+    kb.append([InlineKeyboardButton("بازگشت", callback_data="menu_analyze")])
+    await query.edit_message_text(f"تایم‌فریم {symbol}:", reply_markup=InlineKeyboardMarkup(kb))
+
 
 async def show_strategy_menu(query, symbol, tf):
-    kb = [
-        [InlineKeyboardButton("⚡ ICT", callback_data=f"strat_{symbol}_{tf}_ICT"), InlineKeyboardButton("🏛 SMC", callback_data=f"strat_{symbol}_{tf}_SMC")],
-        [InlineKeyboardButton("👑 ترکیبی", callback_data=f"strat_{symbol}_{tf}_COMBINED"), InlineKeyboardButton("🏦 پراپ (Prop)", callback_data=f"strat_{symbol}_{tf}_PROP")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data=f"back_tf_{symbol}")]
-    ]
-    await query.message.edit_text(f"⚙️ **استراتژی برای {symbol} ({tf}):**", reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
+    kb = [[InlineKeyboardButton("ICT", callback_data=f"strat_{symbol}_{tf}_ICT"), InlineKeyboardButton("SMC", callback_data=f"strat_{symbol}_{tf}_SMC")],
+          [InlineKeyboardButton("ترکیبی", callback_data=f"strat_{symbol}_{tf}_COMBINED"), InlineKeyboardButton("PROP", callback_data=f"strat_{symbol}_{tf}_PROP")],
+          [InlineKeyboardButton("بازگشت", callback_data=f"back_tf_{symbol}")]]
+    await query.edit_message_text(f"استراتژی {symbol} ({tf}):", reply_markup=InlineKeyboardMarkup(kb))
 
-# ==========================================
-# بخش ۷: سیستم‌های خودکار
-# ==========================================
+
+async def show_backtest_timeframes(query, symbol):
+    kb = []
+    for i in range(0, len(TIMEFRAMES), 3):
+        kb.append([InlineKeyboardButton(tf, callback_data=f"btm_{symbol}_{tf}") for tf in TIMEFRAMES[i:i+3]])
+    kb.append([InlineKeyboardButton("بازگشت", callback_data="menu_backtest")])
+    await query.edit_message_text(f"تایم‌فریم بک‌تست {symbol}:", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    data = q.data
+    uid = update.effective_user.id
+
+    if data == "menu_main":
+        await start(update, context)
+    elif data == "menu_analyze":
+        await show_symbol_menu(q, "sym")
+    elif data == "menu_backtest":
+        await show_symbol_menu(q, "bt")
+    elif data.startswith("sym_"):
+        await show_timeframe_menu(q, data[4:])
+    elif data.startswith("tf_"):
+        _, symbol, tf = data.split("_", 2)
+        await show_strategy_menu(q, symbol, tf)
+    elif data.startswith("strat_"):
+        _, symbol, tf, strategy = data.split("_", 3)
+        await q.edit_message_text(f"در حال تحلیل {symbol} ({tf})...")
+        df, sd, err = await asyncio.to_thread(analyze_market, symbol, tf, strategy, uid)
+        if err:
+            await q.message.reply_text(f"خطا در تحلیل: {err}")
+            return
+        await q.message.reply_text(generate_message(sd))
+        chart = await asyncio.to_thread(generate_chart, df, sd)
+        if chart:
+            await q.message.reply_photo(photo=chart)
+        context.user_data["last_signal"] = sd
+        kb = [[InlineKeyboardButton("ثبت در ژورنال", callback_data="save_jrnl")],
+              [InlineKeyboardButton("تغییر تایم‌فریم", callback_data=f"back_tf_{symbol}"), InlineKeyboardButton("تغییر نماد", callback_data="menu_analyze")],
+              [InlineKeyboardButton("منوی اصلی", callback_data="menu_main")]]
+        await q.message.reply_text("عملیات بعدی:", reply_markup=InlineKeyboardMarkup(kb))
+    elif data.startswith("back_tf_"):
+        await show_timeframe_menu(q, data[8:])
+    elif data == "save_jrnl":
+        sd = context.user_data.get("last_signal")
+        if not sd:
+            await q.answer("تحلیلی برای ثبت وجود ندارد", show_alert=True); return
+        with db_connect() as conn:
+            conn.execute("INSERT INTO journal(user_id,date,symbol,tf,strategy,signal,entry,sl,tp1,tp2,tp3,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (uid, datetime.now(timezone.utc).isoformat(), sd["symbol"], sd["tf"], sd["strategy"], sd["signal"], sd["entry"], sd["sl"], sd["tp1"], sd["tp2"], sd["tp3"], "Pending" if sd["signal"] in ("BUY", "SELL") else "WAIT"))
+        await q.answer("در ژورنال ثبت شد")
+    elif data.startswith("bt_"):
+        await show_backtest_timeframes(q, data[3:])
+    elif data.startswith("btm_"):
+        _, symbol, tf = data.split("_", 2)
+        kb = [[InlineKeyboardButton("۱ ماه", callback_data=f"btp_{symbol}_{tf}_1"), InlineKeyboardButton("۳ ماه", callback_data=f"btp_{symbol}_{tf}_3"), InlineKeyboardButton("۶ ماه", callback_data=f"btp_{symbol}_{tf}_6")],
+              [InlineKeyboardButton("بازگشت", callback_data=f"bt_{symbol}")]]
+        await q.edit_message_text(f"بازه بک‌تست {symbol} ({tf}):", reply_markup=InlineKeyboardMarkup(kb))
+    elif data.startswith("btp_"):
+        _, symbol, tf, months = data.split("_", 3)
+        await q.edit_message_text("در حال اجرای بک‌تست؛ لطفاً صبر کنید...")
+        report = await asyncio.to_thread(run_backtest, symbol, tf, int(months), "COMBINED", uid)
+        await q.message.reply_text(report, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت به بک‌تست", callback_data="menu_backtest")]]))
+    elif data == "menu_settings":
+        await show_settings(q, uid)
+    elif data == "tog_scan":
+        st = get_user_settings(uid); update_user_setting(uid, "auto_scan", 0 if st["auto_scan"] else 1); await show_settings(q, uid)
+    elif data == "set_int":
+        kb = [[InlineKeyboardButton("15 دقیقه", callback_data="int_15"), InlineKeyboardButton("30 دقیقه", callback_data="int_30"), InlineKeyboardButton("60 دقیقه", callback_data="int_60")], [InlineKeyboardButton("بازگشت", callback_data="menu_settings")]]
+        await q.edit_message_text("بازه اسکن:", reply_markup=InlineKeyboardMarkup(kb))
+    elif data.startswith("int_"):
+        update_user_setting(uid, "scan_interval", int(data.split("_")[1])); await show_settings(q, uid)
+    elif data == "set_tf":
+        kb = [[InlineKeyboardButton(tf, callback_data=f"stf_{tf}") for tf in TIMEFRAMES[i:i+3]] for i in range(0, len(TIMEFRAMES), 3)]
+        kb.append([InlineKeyboardButton("بازگشت", callback_data="menu_settings")])
+        await q.edit_message_text("تایم‌فریم اسکن:", reply_markup=InlineKeyboardMarkup(kb))
+    elif data.startswith("stf_"):
+        update_user_setting(uid, "scan_tf", data[4:]); await show_settings(q, uid)
+    elif data == "set_atr":
+        kb = [[InlineKeyboardButton("1.0", callback_data="atr_1.0"), InlineKeyboardButton("1.5", callback_data="atr_1.5"), InlineKeyboardButton("2.0", callback_data="atr_2.0")], [InlineKeyboardButton("بازگشت", callback_data="menu_settings")]]
+        await q.edit_message_text("ضریب ATR حد ضرر:", reply_markup=InlineKeyboardMarkup(kb))
+    elif data.startswith("atr_"):
+        update_user_setting(uid, "atr_mult", float(data[4:])); await show_settings(q, uid)
+    elif data == "menu_journal":
+        with db_connect() as conn:
+            wins = conn.execute("SELECT COUNT(*) FROM journal WHERE user_id=? AND status LIKE 'Win%'", (uid,)).fetchone()[0]
+            losses = conn.execute("SELECT COUNT(*) FROM journal WHERE user_id=? AND status='Loss'", (uid,)).fetchone()[0]
+            rows = conn.execute("SELECT id,date,symbol,tf,signal,status FROM journal WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
+        closed = wins + losses; wr = wins/closed*100 if closed else 0
+        kb = [[InlineKeyboardButton(f"{r[1][:16]} | {r[2]} {r[3]} | {r[4]} [{r[5]}]", callback_data=f"jrnl_{r[0]}")] for r in rows]
+        kb.append([InlineKeyboardButton("بازگشت", callback_data="menu_main")])
+        await q.edit_message_text(f"ژورنال\nبرد: {wins} | باخت: {losses}\nWin Rate معاملات بسته‌شده: {wr:.1f}%", reply_markup=InlineKeyboardMarkup(kb))
+    elif data.startswith("jrnl_"):
+        jid = int(data.split("_")[1])
+        with db_connect() as conn:
+            item = conn.execute("SELECT * FROM journal WHERE id=? AND user_id=?", (jid, uid)).fetchone()
+        if not item:
+            await q.answer("معامله پیدا نشد", show_alert=True); return
+        kb = [[InlineKeyboardButton("Win", callback_data=f"jstat_{jid}_Win"), InlineKeyboardButton("Loss", callback_data=f"jstat_{jid}_Loss"), InlineKeyboardButton("BE", callback_data=f"jstat_{jid}_BE")],
+              [InlineKeyboardButton("یادداشت", callback_data=f"jnote_{jid}"), InlineKeyboardButton("ثبت عکس", callback_data=f"jphoto_{jid}")],
+              [InlineKeyboardButton("حذف", callback_data=f"jdel_{jid}"), InlineKeyboardButton("بازگشت", callback_data="menu_journal")]]
+        await q.edit_message_text(f"معامله #{jid}\n{item[3]} {item[4]}\nسیگنال: {item[6]}\nEntry: {item[7]} | SL: {item[8]}\nوضعیت: {item[12]}", reply_markup=InlineKeyboardMarkup(kb))
+    elif data.startswith("jnote_"):
+        context.user_data["note_j_id"] = int(data.split("_")[1])
+        await q.edit_message_text("یادداشت معامله را در پیام بعدی بفرستید.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("لغو", callback_data="menu_journal")]]))
+    elif data.startswith("jphoto_"):
+        context.user_data["photo_j_id"] = int(data.split("_")[1])
+        await q.edit_message_text("عکس نمودار را در پیام بعدی بفرستید.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("لغو", callback_data="menu_journal")]]))
+    elif data.startswith("jstat_"):
+        _, jid, status = data.split("_")
+        with db_connect() as conn:
+            conn.execute("UPDATE journal SET status=? WHERE id=? AND user_id=?", (status, int(jid), uid))
+        await q.edit_message_text("وضعیت معامله به‌روزرسانی شد", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت به ژورنال", callback_data="menu_journal")]]))
+    elif data.startswith("jdel_"):
+        jid = int(data.split("_")[1])
+        with db_connect() as conn:
+            conn.execute("DELETE FROM journal WHERE id=? AND user_id=?", (jid, uid))
+        await q.edit_message_text("معامله حذف شد", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت به ژورنال", callback_data="menu_journal")]]))
+    elif data == "menu_calendar":
+        report = await asyncio.to_thread(get_economic_calendar)
+        await q.edit_message_text(report, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت", callback_data="menu_main")]]))
+    elif data == "menu_help":
+        await q.edit_message_text("راهنما: ابتدا نماد، تایم‌فریم و استراتژی را انتخاب کنید. امتیاز ستاپ احتمال برد نیست. بک‌تست فقط در صورت پوشش واقعی بازه زمانی گزارش می‌شود.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت", callback_data="menu_main")]]))
+
+
+# ============================================================
+# Economic calendar
+# ============================================================
+def get_economic_calendar():
+    try:
+        response = requests.get("https://nfs.faireconomy.media/ff_calendar_thisweek.json", headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
+        response.raise_for_status()
+        events = response.json()
+        today = datetime.now(timezone.utc).date().isoformat()
+        selected = [e for e in events if e.get("impact") == "High" and str(e.get("date", "")).startswith(today)]
+        if not selected:
+            return "تقویم اقتصادی: رویداد با تأثیر بالا برای امروز در داده دریافتی پیدا نشد."
+        lines = ["رویدادهای مهم امروز (زمان منبع، UTC):"]
+        for e in selected:
+            date_text = str(e.get("date", ""))
+            clock = date_text.split("T")[1][:5] if "T" in date_text else "نامشخص"
+            lines.append(f"🔴 {clock} | {e.get('country','')} | {e.get('title','')} | {e.get('currency','')}")
+        return "\n".join(lines)
+    except Exception as exc:
+        return f"خطا در دریافت تقویم: {exc}"
+
+
+# ============================================================
+# Automated scanner / trade tracker
+# ============================================================
 async def auto_scanner_job(context: ContextTypes.DEFAULT_TYPE):
-    conn = sqlite3.connect('bot_data.db', timeout=10)
-    c = conn.cursor()
-    c.execute("SELECT user_id, scan_tf FROM users WHERE auto_scan=1")
-    users = c.fetchall()
-    conn.close()
-    for user_id, tf in users:
-        for sym in ["XAUUSD", "EURUSD", "GBPUSD", "AUDUSD"]:
-            _, sd, _ = analyze_market(sym, tf, "COMBINED", user_id)
-            if sd and sd['score'] >= 8:
-                msg = f"🚨 **AUTO SCAN ALERT** 🚨\n\n" + generate_message(sd)
-                conn2 = sqlite3.connect('bot_data.db', timeout=10)
-                c2 = conn2.cursor()
-                c2.execute("INSERT INTO journal (user_id, date, symbol, tf, strategy, signal, entry, sl, tp1, tp2, tp3, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                          (user_id, datetime.now().strftime("%Y-%m-%d %H:%M"), sd['symbol'], sd['tf'], sd['strategy'], sd['signal'], sd['entry'], sd['sl'], sd['tp1'], sd['tp2'], sd['tp3'], "Pending"))
-                conn2.commit(); conn2.close()
-                try: await context.bot.send_message(chat_id=user_id, text=msg + "\n\n✅ **این سیگنال به صورت خودکار در ژورنال ثبت شد.**", parse_mode='Markdown')
-                except: pass
+    with db_connect() as conn:
+        users = conn.execute("SELECT user_id,scan_tf,scan_interval FROM users WHERE auto_scan=1").fetchall()
+    now = datetime.now(timezone.utc)
+    for uid, tf, interval in users:
+        # job اصلی هر دقیقه اجرا می‌شود؛ تنظیم بازه واقعی هر کاربر اینجا اعمال می‌شود.
+        minute = int(now.timestamp() // 60)
+        if minute % max(1, int(interval)) != 0:
+            continue
+        for symbol in SYMBOLS:
+            try:
+                _, sd, err = await asyncio.to_thread(analyze_market, symbol, tf, "COMBINED", uid)
+                if err or not sd or sd["signal"] not in ("BUY", "SELL") or sd["entry"] is None:
+                    continue
+                key = f"{sd['signal']}|{sd['asof']}|{sd['entry']:.8f}"
+                with db_connect() as conn:
+                    prev = conn.execute("SELECT signal_key FROM scan_state WHERE user_id=? AND symbol=? AND tf=?", (uid, symbol, tf)).fetchone()
+                    if prev and prev[0] == key:
+                        continue
+                    conn.execute("INSERT INTO scan_state(user_id,symbol,tf,signal_key,created_at) VALUES(?,?,?,?,?) ON CONFLICT(user_id,symbol,tf) DO UPDATE SET signal_key=excluded.signal_key,created_at=excluded.created_at", (uid, symbol, tf, key, now.isoformat()))
+                    conn.execute("INSERT INTO journal(user_id,date,symbol,tf,strategy,signal,entry,sl,tp1,tp2,tp3,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (uid, now.isoformat(), symbol, tf, "COMBINED", sd["signal"], sd["entry"], sd["sl"], sd["tp1"], sd["tp2"], sd["tp3"], "Pending"))
+                await context.bot.send_message(chat_id=uid, text="🚨 سیگنال جدید\n\n" + generate_message(sd))
+            except Exception:
+                log.exception("Auto scan error for %s", symbol)
+
 
 async def live_tracker_job(context: ContextTypes.DEFAULT_TYPE):
-    conn = sqlite3.connect('bot_data.db', timeout=10)
-    c = conn.cursor()
-    c.execute("SELECT id, user_id, symbol, signal, entry, sl, tp1, tp2, tp3 FROM journal WHERE status='Pending'")
-    trades = c.fetchall()
-    for t in trades:
-        j_id, user_id, sym, sig, entry, sl, tp1, tp2, tp3 = t
+    with db_connect() as conn:
+        trades = conn.execute("SELECT id,user_id,symbol,signal,entry,sl,tp1,tp2,tp3,date FROM journal WHERE status='Pending' AND signal IN ('BUY','SELL')").fetchall()
+    for trade in trades:
+        jid, uid, symbol, signal, entry, sl, tp1, tp2, tp3, created_at = trade
         try:
-            raw = bq.ohlc(sym, interval="1m", limit=5)
-            if not raw: continue
-            df = pd.DataFrame(raw)
-            df.columns = [c.lower() for c in df.columns]
-            high, low = df['high'].max(), df['low'].min()
-            hit_tp, hit_sl = False, False
-            if "BUY" in sig:
-                if high >= tp3: hit_tp = "TP3"
-                elif high >= tp2: hit_tp = "TP2"
-                elif high >= tp1: hit_tp = "TP1"
-                if low <= sl: hit_sl = True
-            elif "SELL" in sig:
-                if low <= tp3: hit_tp = "TP3"
-                elif low <= tp2: hit_tp = "TP2"
-                elif low <= tp1: hit_tp = "TP1"
-                if high >= sl: hit_sl = True
-            if hit_tp:
-                status = f"Win ({hit_tp})"
-                conn.execute("UPDATE journal SET status=? WHERE id=?", (status, j_id))
-                conn.commit()
-                msg = f"🎯 **{sym} - {hit_tp} Hit!**\n\n"
-                if hit_tp == "TP1": msg += "💡 **نکته حرفه‌ای:** همین الان SL رو بیار روی نقطه ورود تا بدون ریسک بشی!"
-                await context.bot.send_message(chat_id=user_id, text=msg)
-            elif hit_sl:
-                conn.execute("UPDATE journal SET status='Loss' WHERE id=?", (j_id,))
-                conn.commit()
-                await context.bot.send_message(chat_id=user_id, text=f"❌ **{sym} - Stop Loss Hit!**")
-        except: pass
-    conn.close()
+            df = await asyncio.to_thread(fetch_ohlc, symbol, "1m", MAX_DATA_LIMIT)
+            df = await asyncio.to_thread(drop_incomplete_last_candle, df, "1m")
+            # فقط کندل‌های بسته‌شده بعد از زمان ثبت سیگنال بررسی می‌شوند؛ دو کندل آخر کافی نیست.
+            created_ts = pd.to_datetime(created_at, utc=True, errors="coerce")
+            if pd.isna(created_ts) or not isinstance(df.index, pd.DatetimeIndex):
+                continue
+            df = df.loc[df.index > created_ts]
+            if df.empty:
+                continue
+            # برخورد SL و TP در یک کندل مبهم است؛ فرض محافظه‌کارانه SL-first.
+            status = None
+            for _, candle in df.iterrows():
+                if signal == "BUY":
+                    sl_hit, tp_hit = candle["Low"] <= sl, candle["High"] >= tp1
+                else:
+                    sl_hit, tp_hit = candle["High"] >= sl, candle["Low"] <= tp1
+                if sl_hit and tp_hit:
+                    status = "Loss"
+                    break
+                if sl_hit:
+                    status = "Loss"; break
+                if tp_hit:
+                    status = "Win (TP1)"; break
+            if status:
+                with db_connect() as conn:
+                    conn.execute("UPDATE journal SET status=? WHERE id=? AND user_id=? AND status='Pending'", (status, jid, uid))
+                await context.bot.send_message(chat_id=uid, text=f"{symbol}: وضعیت معامله {status} شد. (بررسی بر اساس کندل‌های یک‌دقیقه‌ای)")
+        except Exception:
+            log.exception("Live tracker error for journal id %s", jid)
+
 
 async def daily_report_job(context: ContextTypes.DEFAULT_TYPE):
-    conn = sqlite3.connect('bot_data.db', timeout=10)
-    c = conn.cursor()
-    c.execute("SELECT user_id FROM users")
-    users = c.fetchall()
-    for u in users:
-        uid = u[0]
-        today = datetime.now().strftime("%Y-%m-%d")
-        c.execute("SELECT COUNT(*), SUM(CASE WHEN status LIKE 'Win%' THEN 1 ELSE 0 END) FROM journal WHERE user_id=? AND date LIKE ?", (uid, f"{today}%"))
-        total, wins = c.fetchone()
-        if total and total > 0:
-            msg = f"🌙 **Daily Report**\n\n📊 Trades today: {total}\n✅ Wins: {wins}\n📈 Win Rate: {(wins/total*100):.0f}%"
-            try: await context.bot.send_message(chat_id=uid, text=msg)
-            except: pass
-    conn.close()
+    today = datetime.now(timezone.utc).date().isoformat()
+    with db_connect() as conn:
+        users = conn.execute("SELECT user_id FROM users").fetchall()
+        for (uid,) in users:
+            total, wins, losses = conn.execute("SELECT COUNT(*), SUM(CASE WHEN status LIKE 'Win%' THEN 1 ELSE 0 END), SUM(CASE WHEN status='Loss' THEN 1 ELSE 0 END) FROM journal WHERE user_id=? AND date LIKE ?", (uid, f"{today}%")).fetchone()
+            closed = (wins or 0) + (losses or 0)
+            if closed:
+                await context.bot.send_message(chat_id=uid, text=f"گزارش روزانه UTC\nمعاملات بسته‌شده: {closed}\nبرد: {wins or 0}\nباخت: {losses or 0}\nWin Rate: {(wins or 0)/closed*100:.1f}%")
 
-# ==========================================
-# بخش ۸: هندلر متن‌ها
-# ==========================================
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text.strip()
-    state = context.user_data.get('state')
+    text = update.message.text
     if text == "🏠 منوی اصلی":
-        await start(update, context); return
-    if state == 'calc_balance':
-        try:
-            context.user_data['calc_bal'] = float(text.replace('$', '').replace(',', ''))
-            context.user_data['state'] = 'calc_risk'
-            await update.message.reply_text("✅ موجودی ثبت شد.\n\nلطفاً **درصد ریسک** خود را وارد کنید (مثلاً `1` برای ۱٪):")
-        except: await update.message.reply_text("❌ لطفاً فقط عدد وارد کنید.")
-    elif state == 'calc_risk':
-        try:
-            context.user_data['calc_risk'] = float(text.replace('%', ''))
-            context.user_data['state'] = 'calc_sl'
-            await update.message.reply_text("✅ ریسک ثبت شد.\n\nلطفاً **حد ضرر (SL)** خود را به **پیپ** وارد کنید (مثلاً `20`):")
-        except: await update.message.reply_text("❌ لطفاً فقط عدد وارد کنید.")
-    elif state == 'calc_sl':
-        try:
-            sl_pips = float(text)
-            bal = context.user_data['calc_bal']; risk = context.user_data['calc_risk']
-            risk_amount = bal * (risk / 100)
-            lot = risk_amount / (sl_pips * 10) if sl_pips > 0 else 0
-            msg = f"🧮 **نتیجه ماشین‌حساب:**\n\n💵 سرمایه: `${bal}`\n⚠️ ریسک: `{risk}%` (${risk_amount:.2f})\n🛑 SL: `{sl_pips} Pip`\n━━━━━━━━━━━━━━━━\n📊 **حجم:** `{lot:.2f} Lot`"
-            context.user_data['state'] = None
-            await update.message.reply_text(msg, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="menu_main")]]), parse_mode='Markdown')
-        except: await update.message.reply_text("❌ لطفاً فقط عدد وارد کنید.")
-    elif state == 'bt_balance':
-        try:
-            context.user_data['bt_init_bal'] = float(text.replace('$', '').replace(',', ''))
-            context.user_data['state'] = 'bt_risk'
-            await update.message.reply_text("✅ سرمایه اولیه ثبت شد.\n\nلطفاً **درصد ریسک در هر معامله** را وارد کنید (مثلاً `1`):")
-        except: await update.message.reply_text("❌ لطفاً فقط عدد وارد کنید.")
-    elif state == 'bt_risk':
-        try:
-            context.user_data['bt_risk_pct'] = float(text.replace('%', ''))
-            context.user_data['state'] = None
-            await update.message.reply_text("⏳ در حال شبیه‌سازی دیتای گذشته...")
-            symbol = context.user_data['bt_sym']
-            tf = context.user_data['bt_tf']
-            strat = context.user_data['bt_strat']
-            months = context.user_data['bt_months']
-            init_bal = context.user_data['bt_init_bal']
-            risk_pct = context.user_data['bt_risk_pct']
-            user_id = update.effective_user.id
-            result = run_backtest(symbol, tf, months, strat, user_id, init_bal, risk_pct)
-            if not result or "error" in result:
-                await update.message.reply_text(f"❌ خطا در بک‌تست: {result.get('error', 'داده کافی نیست') if result else 'خطای ناشناخته'}")
-                return
-            context.user_data['bt_data'] = result
-            kb = [[InlineKeyboardButton("📋 مشاهده جزئیات معاملات", callback_data="btdetails_0")],
-                  [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_main")]]
-            await update.message.reply_text(result['summary'], reply_markup=InlineKeyboardMarkup(kb), parse_mode='Markdown')
-        except Exception as ex:
-            await update.message.reply_text(f"❌ خطا: {ex}")
-    elif context.user_data.get('note_j_id'):
-        j_id = context.user_data['note_j_id']
-        conn = sqlite3.connect('bot_data.db', timeout=10)
-        conn.execute("UPDATE journal SET note=? WHERE id=?", (text, j_id))
-        conn.commit(); conn.close()
-        context.user_data['note_j_id'] = None
-        await update.message.reply_text("✅ Note saved!", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data=f"jrnl_{j_id}")]]))
+        await start(update, context)
+        return
+    jid = context.user_data.get("note_j_id")
+    if jid:
+        with db_connect() as conn:
+            conn.execute("UPDATE journal SET note=? WHERE id=? AND user_id=?", (text, jid, update.effective_user.id))
+        context.user_data.pop("note_j_id", None)
+        await update.message.reply_text("یادداشت ذخیره شد.")
+
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if context.user_data.get('photo_j_id'):
-        j_id = context.user_data['photo_j_id']
-        conn = sqlite3.connect('bot_data.db', timeout=10)
-        conn.execute("UPDATE journal SET image_id=? WHERE id=?", (update.message.photo[-1].file_id, j_id))
-        conn.commit(); conn.close()
-        context.user_data['photo_j_id'] = None
-        await update.message.reply_text("✅ Photo saved!", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data=f"jrnl_{j_id}")]]))
+    jid = context.user_data.get("photo_j_id")
+    if not jid:
+        return
+    with db_connect() as conn:
+        conn.execute("UPDATE journal SET image_id=? WHERE id=? AND user_id=?", (update.message.photo[-1].file_id, jid, update.effective_user.id))
+    context.user_data.pop("photo_j_id", None)
+    await update.message.reply_text("عکس معامله ذخیره شد.")
+
 
 def main():
-    if not TELEGRAM_BOT_TOKEN: return
+    if not TELEGRAM_BOT_TOKEN:
+        raise RuntimeError("متغیر محیطی TELEGRAM_BOT_TOKEN تنظیم نشده است")
     init_db()
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
@@ -1162,11 +1041,14 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     jq = app.job_queue
-    jq.run_repeating(auto_scanner_job, interval=1800, first=10)
-    jq.run_repeating(live_tracker_job, interval=300, first=10)
-    jq.run_daily(daily_report_job, time=time(hour=23, minute=0))
-    print("✅ God-Tier Terminal is running...")
+    if jq is None:
+        raise RuntimeError("python-telegram-bot[job-queue] نصب نشده یا JobQueue در دسترس نیست")
+    jq.run_repeating(auto_scanner_job, interval=60, first=15)
+    jq.run_repeating(live_tracker_job, interval=60, first=20)
+    jq.run_daily(daily_report_job, time=time(hour=23, minute=0, tzinfo=timezone.utc))
+    log.info("Trading analysis bot started")
     app.run_polling()
+
 
 if __name__ == "__main__":
     main()
