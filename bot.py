@@ -4,6 +4,8 @@ import math
 import sqlite3
 import asyncio
 import logging
+import threading
+import time as time_module
 from contextlib import contextmanager
 from datetime import datetime, time, timedelta, timezone
 
@@ -24,14 +26,23 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 DB_PATH = os.environ.get("BOT_DB_PATH", "bot_data.db")
 CHART_CANDLES = 150
 LOOKBACK_ZONES = 150
-MAX_DATA_LIMIT = 1000  # سقف رسمی endpoint کندل Biquote؛ تاریخچه آن rolling است.
-SYMBOLS = ["EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "XAUUSD"]
-TIMEFRAMES = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"]
+MAX_DATA_LIMIT = 1000  # فقط برای دریافت زنده Biquote و Tracker داخلی 1m
+HISTORY_CANDLES = 9000  # حداقل تاریخچه درخواستی از Dukascopy
+PROP_RISK_PCT = 0.5
+PROP_DAILY_LOSS_LIMIT_PCT = 3.0
+PROP_MAX_DRAWDOWN_PCT = 6.0
+HISTORICAL_CACHE_DIR = os.environ.get("HISTORICAL_CACHE_DIR", "historical_cache")
+HISTORICAL_CACHE_TTL = 300
+SYMBOLS = ["EURUSD", "GBPUSD", "AUDUSD", "XAUUSD"]
+TIMEFRAMES = ["15m", "1h", "4h"]
+DUKASCOPY_FEED_VERSION = int(os.environ.get("DUKASCOPY_FEED_VERSION", "2"))
 STRATEGIES = ["ICT", "SMC", "COMBINED", "PROP"]
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("trading-bot")
 bq = Biquote()
+_HISTORICAL_CACHE = {}
+_HISTORICAL_LOCK = threading.RLock()
 
 
 # ============================================================
@@ -66,6 +77,7 @@ def init_db():
             user_id INTEGER NOT NULL, symbol TEXT NOT NULL, tf TEXT NOT NULL,
             signal_key TEXT NOT NULL, created_at TEXT NOT NULL,
             PRIMARY KEY(user_id, symbol, tf))""")
+        conn.execute("UPDATE users SET scan_tf='15m' WHERE scan_tf NOT IN ('15m','1h','4h')")
 
 
 def get_user_settings(user_id):
@@ -74,7 +86,11 @@ def get_user_settings(user_id):
         if row is None:
             conn.execute("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (user_id,))
             row = (0, 30, "15m", 1.5, 2.0, 0)
-    return dict(zip(["auto_scan", "scan_interval", "scan_tf", "atr_mult", "rr_ratio", "dxy_filter"], row))
+    settings = dict(zip(["auto_scan", "scan_interval", "scan_tf", "atr_mult", "rr_ratio", "dxy_filter"], row))
+    if settings["scan_tf"] not in TIMEFRAMES:
+        settings["scan_tf"] = "15m"
+        update_user_setting(user_id, "scan_tf", "15m")
+    return settings
 
 
 def update_user_setting(user_id, setting, value):
@@ -134,6 +150,135 @@ def fetch_ohlc(symbol, interval, limit=MAX_DATA_LIMIT):
         raise ValueError("داده قیمت دارای مقدار نامعتبر است")
     return df
 
+
+
+def _normalize_historical_frame(raw, symbol, interval):
+    """Normalize Dukascopy Candle objects/DataFrames to the bot's OHLC schema."""
+    if isinstance(raw, pd.DataFrame):
+        frame = raw.copy()
+    else:
+        records = []
+        for candle in raw:
+            if isinstance(candle, dict):
+                records.append(candle)
+            else:
+                records.append({
+                    key: getattr(candle, key, None)
+                    for key in ("timestamp", "time", "open", "high", "low", "close", "volume")
+                })
+        frame = pd.DataFrame(records)
+    if frame.empty:
+        raise ValueError(f"Dukascopy برای {symbol} ({interval}) داده‌ای برنگرداند")
+    frame.columns = [str(c).strip().lower() for c in frame.columns]
+    aliases = {"time": "timestamp", "datetime": "timestamp", "date": "timestamp", "vol": "volume"}
+    for old, new in aliases.items():
+        if old in frame.columns and new not in frame.columns:
+            frame.rename(columns={old: new}, inplace=True)
+    if "timestamp" in frame.columns:
+        ts = frame.pop("timestamp")
+    elif isinstance(frame.index, pd.DatetimeIndex):
+        ts = pd.Series(frame.index, index=frame.index)
+    else:
+        raise ValueError("Dukascopy timestamp معتبر ارائه نکرد")
+    if pd.api.types.is_numeric_dtype(ts):
+        numeric_ts = pd.to_numeric(ts, errors="coerce")
+        median = numeric_ts.dropna().abs().median() if numeric_ts.notna().any() else 0
+        unit = "ms" if median > 1e11 else "s"
+        index = pd.to_datetime(numeric_ts, unit=unit, utc=True, errors="coerce")
+    else:
+        index = pd.to_datetime(ts, utc=True, errors="coerce")
+    frame.index = pd.DatetimeIndex(index, name="time")
+    required = ["open", "high", "low", "close"]
+    missing = [c for c in required if c not in frame.columns]
+    if missing:
+        raise ValueError("ستون‌های قیمت در داده Dukascopy ناقص است: " + ", ".join(missing))
+    for col in required + (["volume"] if "volume" in frame.columns else []):
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    frame.dropna(subset=required, inplace=True)
+    frame.sort_index(inplace=True)
+    frame = frame[~frame.index.duplicated(keep="last")]
+    frame.rename(columns={"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"}, inplace=True)
+    if "Volume" not in frame.columns:
+        frame["Volume"] = 0.0
+    frame = frame[["Open", "High", "Low", "Close", "Volume"]].astype(float)
+    if not np.isfinite(frame[["Open", "High", "Low", "Close"]].to_numpy()).all():
+        raise ValueError("داده Dukascopy شامل قیمت نامعتبر است")
+    frame = drop_incomplete_last_candle(frame, interval)
+    return frame
+
+
+def fetch_historical_ohlc(symbol, interval, limit=HISTORY_CANDLES, force_refresh=False):
+    """Fetch archived closed candles from Dukascopy; Biquote remains the live source."""
+    if symbol not in SYMBOLS:
+        raise ValueError(f"نماد {symbol} در فهرست مجاز نیست")
+    tf_map = {
+        "15m": (15, "MINUTE", 15),
+        "1h": (1, "HOUR", 60),
+        "4h": (4, "HOUR", 240),
+    }
+    if interval not in tf_map:
+        raise ValueError(f"تایم‌فریم تاریخی نامعتبر است: {interval}")
+    limit = max(250, int(limit))
+    key = (symbol, interval, limit)
+    now = datetime.now(timezone.utc)
+    with _HISTORICAL_LOCK:
+        cached = _HISTORICAL_CACHE.get(key)
+        if cached and not force_refresh and (time_module.time() - cached[0] < HISTORICAL_CACHE_TTL):
+            return cached[1].copy()
+
+        os.makedirs(HISTORICAL_CACHE_DIR, exist_ok=True)
+        cache_file = os.path.join(HISTORICAL_CACHE_DIR, f"{symbol}_{interval}_{limit}.csv")
+        if not force_refresh and os.path.exists(cache_file):
+            try:
+                if time_module.time() - os.path.getmtime(cache_file) < HISTORICAL_CACHE_TTL:
+                    cached_df = pd.read_csv(cache_file, index_col=0, parse_dates=True)
+                    cached_df.index = pd.to_datetime(cached_df.index, utc=True, errors="coerce")
+                    cached_df = cached_df.dropna().tail(limit)
+                    if len(cached_df) >= limit:
+                        _HISTORICAL_CACHE[key] = (time_module.time(), cached_df)
+                        return cached_df.copy()
+            except Exception:
+                log.warning("Historical cache read failed for %s %s", symbol, interval)
+
+        try:
+            import dukascopy_python as duka
+        except ImportError as exc:
+            raise RuntimeError("کتابخانه dukascopy-python نصب نیست؛ requirements.txt باید به‌روزرسانی شود") from exc
+
+        interval_value, unit_name, minutes = tf_map[interval]
+        unit = getattr(duka.TimeUnit, unit_name)
+        instrument = f"{symbol[:3]}/{symbol[3:]}"
+        # بازار FX در آخر هفته تعطیل است؛ بازه تقویمی را برای پوشش تعداد کندل درخواستی بزرگ‌تر می‌گیریم.
+        calendar_days = int(np.ceil((limit * minutes / 1440.0) * (7.0 / 5.0) * 1.15)) + 7
+        end = now.replace(second=0, microsecond=0)
+        start = end - timedelta(days=calendar_days)
+        try:
+            candles = duka.fetch_candles(
+                instrument=instrument,
+                interval=interval_value,
+                time_unit=unit,
+                offer_side=duka.OfferSide.BID,
+                start=start,
+                end=end,
+                version=DUKASCOPY_FEED_VERSION,
+                validate_instrument_name=False,
+            )
+            rows = list(candles)
+        except Exception as exc:
+            raise RuntimeError(f"دریافت تاریخچه Dukascopy برای {symbol} ({interval}) ناموفق بود: {exc}") from exc
+        if not rows:
+            raise ValueError(f"Dukascopy برای {symbol} ({interval}) کندلی برنگرداند")
+        frame = _normalize_historical_frame(rows, symbol, interval).tail(limit)
+        if len(frame) < limit:
+            raise ValueError(
+                f"تاریخچه Dukascopy کامل نیست: {len(frame)} کندل از {limit} کندل درخواستی برای {symbol} ({interval}) دریافت شد؛ بک‌تست با داده ناقص اجرا نشد"
+            )
+        try:
+            frame.to_csv(cache_file)
+        except Exception:
+            log.warning("Historical cache write failed for %s %s", symbol, interval)
+        _HISTORICAL_CACHE[key] = (time_module.time(), frame.copy())
+        return frame.copy()
 
 def add_indicators(df):
     out = df.copy()
@@ -230,31 +375,38 @@ def detect_structure(df):
 
 
 def detect_order_blocks(df, lookback=LOOKBACK_ZONES, max_zones=8):
-    """Detect OBs only when the displacement candle also breaks confirmed structure."""
+    """Detect structure-confirmed OBs with a practical displacement threshold.
+
+    The prior implementation required a 1.2-ATR candle and searched only three
+    preceding candles. This missed valid blocks formed by a multi-candle impulse.
+    OBs remain tied to a confirmed close-break; signal rules are not changed here.
+    """
     obs = []
-    start = max(3, len(df) - lookback)
+    start = max(6, len(df) - lookback)
     structure_events, _, _ = _structure_events(df)
-    break_events = {event["idx"]: event for event in structure_events}
-    for impulse_idx in range(start, len(df)):
-        event = break_events.get(impulse_idx)
-        if event is None:
+    for event in structure_events:
+        impulse_idx = int(event["idx"])
+        if impulse_idx < start:
             continue
         candle = df.iloc[impulse_idx]
-        atr = candle["ATR"]
-        if not np.isfinite(atr) or atr <= 0:
-            continue
-        body = abs(candle["Close"] - candle["Open"])
-        if body < 1.2 * atr:
+        atr = float(candle["ATR"]) if np.isfinite(candle["ATR"]) else 0.0
+        if atr <= 0:
             continue
         direction = "Bullish" if event["direction"] == "BULLISH" else "Bearish"
         candle_direction = "Bullish" if candle["Close"] > candle["Open"] else "Bearish"
         if direction != candle_direction:
             continue
-        # آخرین کندل مخالف در سه کندل قبل از حرکت پرقدرت
+        body = abs(float(candle["Close"] - candle["Open"]))
+        candle_range = float(candle["High"] - candle["Low"])
+        # پذیرش جابه‌جایی معتبر با بدنه 0.8 ATR یا دامنه 1.2 ATR.
+        if body < 0.8 * atr and candle_range < 1.2 * atr:
+            continue
+        # آخرین کندل مخالف در پنج کندل قبل از شکست ساختار.
         source_idx = None
-        for j in range(impulse_idx - 1, max(impulse_idx - 4, -1), -1):
+        for j in range(impulse_idx - 1, max(impulse_idx - 6, -1), -1):
             source = df.iloc[j]
-            opposite = source["Close"] < source["Open"] if direction == "Bullish" else source["Close"] > source["Open"]
+            opposite = (source["Close"] < source["Open"] if direction == "Bullish"
+                        else source["Close"] > source["Open"])
             if opposite:
                 source_idx = j
                 break
@@ -262,9 +414,13 @@ def detect_order_blocks(df, lookback=LOOKBACK_ZONES, max_zones=8):
             continue
         source = df.iloc[source_idx]
         lower, upper = float(source["Low"]), float(source["High"])
+        if not np.isfinite([lower, upper]).all() or upper <= lower:
+            continue
         state = _zone_state(df, source_idx, lower, upper, direction)
         if state in ("Fresh", "Touched"):
-            obs.append({"zone": (lower, upper), "idx": source_idx, "impulse_idx": impulse_idx, "type": direction, "status": state})
+            obs.append({"zone": (lower, upper), "idx": source_idx,
+                        "impulse_idx": impulse_idx, "type": direction,
+                        "status": state, "confirmed": True})
     # جدیدترین‌ها؛ یک OB برای یک کندل مبدأ تکرار نشود.
     unique = {}
     for ob in sorted(obs, key=lambda x: x["impulse_idx"], reverse=True):
@@ -344,18 +500,18 @@ def drop_incomplete_last_candle(df, interval, now=None):
 
 
 def get_mtf_context(symbol):
-    """Require 4H and 1H EMA50/EMA100 agreement; never infer missing context."""
+    """Use Dukascopy historical candles for stable 1H/4H context."""
     directions = {}
-    for tf, limit in (("4h", 350), ("1h", 500)):
+    for tf in ("4h", "1h"):
         try:
-            raw = fetch_ohlc(symbol, tf, limit)
+            raw = fetch_historical_ohlc(symbol, tf, HISTORY_CANDLES)
             higher = add_indicators(drop_incomplete_last_candle(raw, tf))
             higher["EMA100"] = higher["Close"].ewm(span=100, adjust=False).mean()
             last = higher.iloc[-1]
             directions[tf] = ("BULLISH" if last["EMA50"] > last["EMA100"]
                               else "BEARISH" if last["EMA50"] < last["EMA100"] else "NEUTRAL")
         except Exception as exc:
-            log.warning("%s MTF unavailable for %s: %s", tf, symbol, exc)
+            log.warning("Historical %s MTF unavailable for %s: %s", tf, symbol, exc)
             return "UNAVAILABLE"
     if directions["4h"] == directions["1h"] and directions["4h"] in ("BULLISH", "BEARISH"):
         return directions["4h"]
@@ -363,32 +519,36 @@ def get_mtf_context(symbol):
 
 
 def historical_mtf_context(ohlc_4h, ohlc_1h, signal_close_time):
-    """Return 4H/1H direction using only candles fully closed by signal_close_time."""
+    """Return 4H/1H direction from only fully closed candles, without repeated EMA recomputation."""
     directions = []
     for frame, tf in ((ohlc_4h, "4h"), (ohlc_1h, "1h")):
         if not isinstance(frame.index, pd.DatetimeIndex):
             return "UNAVAILABLE"
         close_times = frame.index + timeframe_delta(tf)
-        available = frame.loc[close_times <= signal_close_time]
-        if len(available) < 100:
+        idx = int(close_times.searchsorted(signal_close_time, side="right") - 1)
+        if idx < 99:
             return "UNAVAILABLE"
-        close = available["Close"]
-        ema50 = close.ewm(span=50, adjust=False).mean().iloc[-1]
-        ema100 = close.ewm(span=100, adjust=False).mean().iloc[-1]
+        row = frame.iloc[idx]
+        if "EMA50" in frame.columns and "EMA100" in frame.columns:
+            ema50, ema100 = float(row["EMA50"]), float(row["EMA100"])
+        else:
+            available = frame.iloc[:idx + 1]["Close"]
+            ema50 = available.ewm(span=50, adjust=False).mean().iloc[-1]
+            ema100 = available.ewm(span=100, adjust=False).mean().iloc[-1]
         directions.append("BULLISH" if ema50 > ema100 else "BEARISH" if ema50 < ema100 else "NEUTRAL")
     if directions[0] == directions[1] and directions[0] in ("BULLISH", "BEARISH"):
         return directions[0]
     return "MIXED"
 
 
-def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE", drop_last=False):
+def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE", drop_last=False, price_override=None):
     df = add_indicators(df)
     # در تحلیل زنده آخرین کندل کنار گذاشته می‌شود؛ در بک‌تست همه کندل‌های ورودی بسته‌شده‌اند.
     work = df.iloc[:-1].copy() if drop_last and len(df) > 3 else df.copy()
     if len(work) < 60:
         raise ValueError("پس از کنار گذاشتن کندل باز، داده بسته‌شده کافی نیست")
     last = work.iloc[-1]
-    price = float(last["Close"])
+    price = float(price_override) if price_override is not None else float(last["Close"])
     atr = float(last["ATR"])
     if not np.isfinite(atr) or atr <= 0:
         raise ValueError("ATR معتبر محاسبه نشد")
@@ -516,13 +676,19 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
     }
 
 
-def analyze_market(symbol="AUDUSD", interval="5m", strategy="COMBINED", user_id=0):
+def analyze_market(symbol="AUDUSD", interval="15m", strategy="COMBINED", user_id=0):
     try:
+        if interval not in TIMEFRAMES:
+            raise ValueError("تایم‌فریم تحلیل باید 15m، 1h یا 4h باشد")
         settings = get_user_settings(user_id) if user_id else {"atr_mult": 1.5, "rr_ratio": 2.0, "dxy_filter": 0}
-        raw_df = fetch_ohlc(symbol, interval, 600)
-        df = drop_incomplete_last_candle(raw_df, interval)
+        # ساختار و زون‌ها از آرشیو Dukascopy؛ قیمت تازه از Biquote.
+        df = fetch_historical_ohlc(symbol, interval, HISTORY_CANDLES)
+        live_df = drop_incomplete_last_candle(fetch_ohlc(symbol, interval, MAX_DATA_LIMIT), interval)
+        live_price = float(live_df["Close"].iloc[-1])
+        df = drop_incomplete_last_candle(df, interval)
         mtf = get_mtf_context(symbol)
-        sd = analyze_dataframe(df, symbol, interval, strategy, settings, mtf, drop_last=False)
+        sd = analyze_dataframe(df, symbol, interval, strategy, settings, mtf, drop_last=False, price_override=live_price)
+        sd["data_source"] = "Dukascopy history + Biquote live price"
         return df, sd, None
     except Exception as exc:
         log.exception("Analysis failed")
@@ -600,9 +766,8 @@ def generate_chart(df, sd):
 # Backtest using the same closed-candle signal engine
 # ============================================================
 def timeframe_delta(tf):
-    return {"1m": timedelta(minutes=1), "5m": timedelta(minutes=5), "15m": timedelta(minutes=15),
-            "30m": timedelta(minutes=30), "1h": timedelta(hours=1), "4h": timedelta(hours=4),
-            "1d": timedelta(days=1)}[tf]
+    return {"1m": timedelta(minutes=1), "15m": timedelta(minutes=15),
+            "1h": timedelta(hours=1), "4h": timedelta(hours=4)}[tf]
 
 
 def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0, risk_pct=1.0):
@@ -613,10 +778,15 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
             return "⚠️ سرمایه اولیه باید عددی بزرگ‌تر از صفر باشد."
         if not np.isfinite(risk_pct) or not 0 < risk_pct <= 5:
             return "⚠️ ریسک هر معامله باید بیشتر از صفر و حداکثر ۵ درصد باشد."
-        if int(months) not in (1, 3, 6):
-            return "⚠️ بازه بک‌تست نامعتبر است."
-        # از سقف داده منبع تجاوز نمی‌کنیم؛ پوشش واقعی را با timestamp بررسی می‌کنیم.
-        df = fetch_ohlc(symbol, tf, MAX_DATA_LIMIT)
+        if int(months) not in (1, 3):
+            return "⚠️ فقط بازه‌های ۱ و ۳ ماه برای بک‌تست فعال هستند."
+        if tf not in TIMEFRAMES:
+            return "⚠️ تایم‌فریم بک‌تست باید 15m، 1h یا 4h باشد."
+        # برای بازه 3ماهه M15، کندل‌های پیش‌نیاز EMA/ساختار نیز جداگانه لحاظ می‌شوند.
+        minutes_per_bar = {"15m": 15, "1h": 60, "4h": 240}[tf]
+        required_bars = int(np.ceil(months * 31 * 24 * 60 / minutes_per_bar)) + 300
+        history_limit = max(HISTORY_CANDLES, required_bars)
+        df = fetch_historical_ohlc(symbol, tf, history_limit)
         if len(df) < 250:
             return f"⚠️ داده کافی نیست؛ فقط {len(df)} کندل دریافت شد. نتیجه‌ای محاسبه نشد."
         if not isinstance(df.index, pd.DatetimeIndex):
@@ -628,9 +798,9 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
         if actual_start > start_required:
             covered_days = max(0, (end_time - actual_start).total_seconds() / 86400)
             return (f"⚠️ داده تاریخی کافی نیست.\n\nدرخواست: {months} ماه برای {symbol} ({tf})\n"
-                    f"پوشش واقعی داده Biquote: حدود {covered_days:.1f} روز\n"
+                    f"پوشش واقعی داده Dukascopy: حدود {covered_days:.1f} روز\n"
                     f"تعداد کندل دریافتی: {len(df)}\n\n"
-                    "Biquote برای هر تایم‌فریم فقط پنجره چرخشی محدودی نگه می‌دارد؛ برای بک‌تست این بازه به منبع آرشیوی نیاز است. آمار صفر یا ساختگی نمایش داده نمی‌شود.")
+                    "آرشیو دریافتی برای این بازه کافی نیست؛ آمار ناقص یا ساختگی نمایش داده نمی‌شود.")
         test_start_idx = int(df.index.searchsorted(start_required))
         if test_start_idx < 220:
             return (f"⚠️ تاریخچه پیش‌نیاز کافی نیست. برای گرم‌شدن EMA100 و ساختار بازار حدود ۲۲۰ کندل قبل از شروع بازه لازم است؛ "
@@ -639,12 +809,15 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
         # دریافت تاریخچه مستقل 4H و 1H برای بازسازی MTF در هر نقطه بک‌تست؛
         # استفاده از وضعیت فعلی بازار در گذشته باعث look-ahead می‌شد.
         try:
-            mtf_4h = fetch_ohlc(symbol, "4h", MAX_DATA_LIMIT)
-            mtf_1h = fetch_ohlc(symbol, "1h", MAX_DATA_LIMIT)
+            mtf_4h = fetch_historical_ohlc(symbol, "4h", HISTORY_CANDLES)
+            mtf_1h = fetch_historical_ohlc(symbol, "1h", HISTORY_CANDLES)
         except Exception as exc:
             return f"⚠️ تاریخچه 4H/1H برای بک‌تست در دسترس نیست؛ نتیجه قابل اتکا تولید نمی‌شود: {exc}"
         if not isinstance(mtf_4h.index, pd.DatetimeIndex) or not isinstance(mtf_1h.index, pd.DatetimeIndex):
             return "⚠️ timestamp تاریخچه 4H/1H معتبر نیست؛ بک‌تست چندتایم‌فریمی متوقف شد."
+        for mtf_frame in (mtf_4h, mtf_1h):
+            mtf_frame["EMA50"] = mtf_frame["Close"].ewm(span=50, adjust=False).mean()
+            mtf_frame["EMA100"] = mtf_frame["Close"].ewm(span=100, adjust=False).mean()
         # برای محاسبه EMA100 در اولین کندل دوره نیز باید حداقل 100 کندل بسته‌شده MTF موجود باشد.
         earliest_4h = mtf_4h.index[0] + 100 * timeframe_delta("4h")
         earliest_1h = mtf_1h.index[0] + 100 * timeframe_delta("1h")
@@ -660,6 +833,9 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
             "BUY": {"wins": 0, "losses": 0, "r": 0.0},
             "SELL": {"wins": 0, "losses": 0, "r": 0.0},
         }
+        # فیلتر مومنتوم ضروری را یک‌بار محاسبه می‌کنیم؛ کندلی که بدنه‌اش زیر 0.8 ATR باشد
+        # طبق قواعد موتور در هر صورت نمی‌تواند سیگنال بسازد، پس تحلیل سنگین برای آن لازم نیست.
+        precomputed = add_indicators(df)
         # هر سیگنال با پنجره آینده حداکثر 20 کندل ارزیابی می‌شود.
         i = max(220, test_start_idx)
         last_exit = -1
@@ -667,7 +843,13 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
             if i <= last_exit:
                 i += 1
                 continue
-            hist = df.iloc[:i+1]
+            pre = precomputed.iloc[i]
+            pre_atr = float(pre["ATR"]) if np.isfinite(pre["ATR"]) else 0.0
+            if pre_atr <= 0 or abs(float(pre["Close"] - pre["Open"])) < 0.8 * pre_atr:
+                i += 1
+                continue
+            # پنجره علّی 400 کندلی برای warm-up EMA100 و تشخیص ساختار؛ داده آینده وارد نمی‌شود.
+            hist = df.iloc[max(0, i - 400):i+1]
             try:
                 signal_close_time = hist.index[-1] + timeframe_delta(tf)
                 mtf_at_signal = historical_mtf_context(mtf_4h, mtf_1h, signal_close_time)
@@ -712,32 +894,54 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
                     outcome, exit_idx = "WIN", j
                     break
             direction = sd["signal"]
-            if outcome == "WIN":
-                wins += 1; total_r += 2.0
-                side_stats[direction]["wins"] += 1
-                side_stats[direction]["r"] += 2.0
-            elif outcome == "LOSS":
-                losses += 1; total_r -= 1.0
-                side_stats[direction]["losses"] += 1
-                side_stats[direction]["r"] -= 1.0
-            elif outcome == "AMBIGUOUS_SL_FIRST":
-                ambiguous += 1; losses += 1; total_r -= 1.0
-                side_stats[direction]["losses"] += 1
-                side_stats[direction]["r"] -= 1.0
-            else:
-                unresolved += 1
             trades.append((sd["asof"], outcome, sd["score"], direction))
             last_exit = exit_idx if exit_idx is not None else min(i+20, len(df)-1)
             i = last_exit + 1
-        closed = wins + losses
-        win_rate = wins / closed * 100 if closed else 0.0
-        # مدل سرمایه: ریسک درصدی از موجودی جاری؛ برد +2R و باخت -1R.
+        # PROP: ریسک ثابت 0.5٪، توقف روزانه در زیان 3٪ و توقف کلی در افت 6٪.
+        if strategy == "PROP":
+            risk_pct = PROP_RISK_PCT
         equity = float(initial_balance)
         peak_equity = equity
         max_dd_cash = 0.0
         max_dd_pct = 0.0
-        for _, outcome, _, _ in trades:
-            if outcome not in ("WIN", "LOSS", "AMBIGUOUS_SL_FIRST"):
+        wins = losses = unresolved = ambiguous = 0
+        total_r = 0.0
+        prop_halted = False
+        daily_halted = set()
+        current_day = None
+        day_start_equity = equity
+        executed_trades = []
+        for trade in trades:
+            stamp, outcome, score, direction = trade
+            trade_day = pd.to_datetime(stamp, utc=True, errors="coerce")
+            trade_day = trade_day.date() if not pd.isna(trade_day) else None
+            if strategy == "PROP":
+                if equity <= peak_equity * (1.0 - PROP_MAX_DRAWDOWN_PCT / 100.0):
+                    prop_halted = True
+                    break
+                if trade_day != current_day:
+                    current_day = trade_day
+                    day_start_equity = equity
+                if trade_day in daily_halted:
+                    continue
+                if day_start_equity > 0 and equity <= day_start_equity * (1.0 - PROP_DAILY_LOSS_LIMIT_PCT / 100.0):
+                    daily_halted.add(trade_day)
+                    continue
+            executed_trades.append(trade)
+            if outcome == "WIN":
+                wins += 1
+                total_r += 2.0
+                side_stats[direction]["wins"] += 1
+                side_stats[direction]["r"] += 2.0
+            elif outcome in ("LOSS", "AMBIGUOUS_SL_FIRST"):
+                losses += 1
+                total_r -= 1.0
+                if outcome == "AMBIGUOUS_SL_FIRST":
+                    ambiguous += 1
+                side_stats[direction]["losses"] += 1
+                side_stats[direction]["r"] -= 1.0
+            else:
+                unresolved += 1
                 continue
             risk_cash = equity * float(risk_pct) / 100.0
             equity += risk_cash * (2.0 if outcome == "WIN" else -1.0)
@@ -746,12 +950,18 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
             dd_pct = (dd_cash / peak_equity * 100.0) if peak_equity > 0 else 0.0
             max_dd_cash = max(max_dd_cash, dd_cash)
             max_dd_pct = max(max_dd_pct, dd_pct)
+        closed = wins + losses
+        win_rate = wins / closed * 100 if closed else 0.0
+        risk_guard_note = ""
+        if strategy == "PROP":
+            risk_guard_note = (f"\n\n🛡️ قوانین PROP اعمال شد: ریسک {PROP_RISK_PCT:g}٪، توقف روزانه در افت {PROP_DAILY_LOSS_LIMIT_PCT:g}٪ و توقف کل در افت {PROP_MAX_DRAWDOWN_PCT:g}٪."
+                               + (" حد افت کل فعال شد و معاملات بعدی متوقف شدند." if prop_halted else ""))
         def side_line(label, stats):
             n = stats["wins"] + stats["losses"]
             wr = stats["wins"] / n * 100.0 if n else 0.0
             return f"{label}: {n} معامله | برد {stats['wins']} | باخت {stats['losses']} | Win Rate {wr:.1f}% | {stats['r']:+.1f}R"
         return (f"🧪 گزارش بک‌تست {symbol} | {tf} | {months} ماه\n\n"
-                f"کندل‌های بررسی‌شده: {len(df)}\nمعاملات صادرشده: {len(trades)}\n"
+                f"کندل‌های بررسی‌شده: {len(df)}\nمعاملات اجراشده: {len(executed_trades)} از {len(trades)} سیگنال\n"
                 f"معاملات بسته‌شده: {closed}\n✅ برد: {wins}\n❌ باخت: {losses}\n"
                 f"⚠️ برخورد هم‌زمان SL/TP (با فرض SL): {ambiguous}\n⏳ بدون نتیجه در افق ۲۰ کندل: {unresolved}\n"
                 f"📈 Win Rate معاملات بسته‌شده: {win_rate:.1f}%\n"
@@ -761,7 +971,8 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
                 f"ریسک هر معامله: {risk_pct:g}%\nسرمایه نهایی تخمینی: ${equity:,.2f}\n"
                 f"سود/زیان خالص: ${equity-initial_balance:+,.2f} ({(equity/initial_balance-1)*100:+.2f}%)\n"
                 f"حداکثر افت سرمایه: ${max_dd_cash:,.2f} ({max_dd_pct:.2f}%)\n\n"
-                "⚠️ محاسبه سرمایه بر پایه ریسک درصدی از موجودی جاری، برد +2R و باخت -1R است. اسپرد، کمیسیون، سوآپ، لغزش قیمت و تفاوت ارزش پیپ نمادها لحاظ نشده‌اند؛ نتیجه تخمینی است و تضمین عملکرد واقعی نیست.")
+                "⚠️ محاسبه سرمایه بر پایه ریسک درصدی از موجودی جاری، برد +2R و باخت -1R است. اسپرد، کمیسیون، سوآپ، لغزش قیمت و تفاوت ارزش پیپ نمادها لحاظ نشده‌اند؛ نتیجه تخمینی است و تضمین عملکرد واقعی نیست."
+                + risk_guard_note)
     except Exception as exc:
         log.exception("Backtest failed")
         return f"❌ خطا در بک‌تست: {exc}"
@@ -828,7 +1039,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("📚 راهنما", callback_data="menu_help")]]
     if update.message:
         await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
-        await update.message.reply_text("منوی اصلی", reply_markup=get_main_keyboard())
     else:
         await update.callback_query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
 
@@ -933,12 +1143,24 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_backtest_timeframes(q, data[3:])
     elif data.startswith("btm_"):
         _, symbol, tf = data.split("_", 2)
-        kb = [[InlineKeyboardButton("۱ ماه", callback_data=f"btp_{symbol}_{tf}_1"), InlineKeyboardButton("۳ ماه", callback_data=f"btp_{symbol}_{tf}_3"), InlineKeyboardButton("۶ ماه", callback_data=f"btp_{symbol}_{tf}_6")],
+        kb = [[InlineKeyboardButton("ICT", callback_data=f"bts_{symbol}_{tf}_ICT"), InlineKeyboardButton("SMC", callback_data=f"bts_{symbol}_{tf}_SMC")],
+              [InlineKeyboardButton("ترکیبی", callback_data=f"bts_{symbol}_{tf}_COMBINED"), InlineKeyboardButton("PROP", callback_data=f"bts_{symbol}_{tf}_PROP")],
               [InlineKeyboardButton("بازگشت", callback_data=f"bt_{symbol}")]]
-        await q.edit_message_text(f"بازه بک‌تست {symbol} ({tf}):", reply_markup=InlineKeyboardMarkup(kb))
+        await q.edit_message_text(f"استراتژی بک‌تست {symbol} ({tf}):", reply_markup=InlineKeyboardMarkup(kb))
+    elif data.startswith("bts_"):
+        _, symbol, tf, strategy = data.split("_", 3)
+        kb = [[InlineKeyboardButton("۱ ماه", callback_data=f"btp_{symbol}_{tf}_{strategy}_1"),
+               InlineKeyboardButton("۳ ماه", callback_data=f"btp_{symbol}_{tf}_{strategy}_3")],
+              [InlineKeyboardButton("بازگشت", callback_data=f"btm_{symbol}_{tf}")]]
+        await q.edit_message_text(f"بازه بک‌تست {symbol} | {tf} | {strategy}:", reply_markup=InlineKeyboardMarkup(kb))
     elif data.startswith("btp_"):
-        _, symbol, tf, months = data.split("_", 3)
-        context.user_data["bt_params"] = {"symbol": symbol, "tf": tf, "months": int(months)}
+        parts = data.split("_")
+        if len(parts) == 5:
+            _, symbol, tf, strategy, months = parts
+        else:  # سازگاری با دکمه‌های قدیمی احتمالی
+            _, symbol, tf, months = parts
+            strategy = "COMBINED"
+        context.user_data["bt_params"] = {"symbol": symbol, "tf": tf, "strategy": strategy, "months": int(months)}
         context.user_data["bt_input_state"] = "balance"
         await q.edit_message_text(
             f"🧪 تنظیمات مالی بک‌تست {symbol} | {tf} | {months} ماه\n\n"
@@ -1055,7 +1277,6 @@ async def auto_scanner_job(context: ContextTypes.DEFAULT_TYPE):
                     if prev and prev[0] == key:
                         continue
                     conn.execute("INSERT INTO scan_state(user_id,symbol,tf,signal_key,created_at) VALUES(?,?,?,?,?) ON CONFLICT(user_id,symbol,tf) DO UPDATE SET signal_key=excluded.signal_key,created_at=excluded.created_at", (uid, symbol, tf, key, now.isoformat()))
-                    conn.execute("INSERT INTO journal(user_id,date,symbol,tf,strategy,signal,entry,sl,tp1,tp2,tp3,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (uid, now.isoformat(), symbol, tf, "COMBINED", sd["signal"], sd["entry"], sd["sl"], sd["tp1"], sd["tp2"], sd["tp3"], "Pending"))
                 await context.bot.send_message(chat_id=uid, text="🚨 سیگنال جدید\n\n" + generate_message(sd))
             except Exception:
                 log.exception("Auto scan error for %s", symbol)
@@ -1123,7 +1344,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     return
                 context.user_data["bt_balance"] = value
                 context.user_data["bt_input_state"] = "risk"
-                await update.message.reply_text("درصد ریسک هر معامله را وارد کنید (مثلاً 1 برای ۱٪، حداکثر 5٪):")
+                await update.message.reply_text("درصد ریسک هر معامله را وارد کنید (برای استراتژی PROP مقدار 0.5٪ به‌صورت خودکار اعمال می‌شود):")
                 return
             if bt_state == "risk":
                 if value > 5:
@@ -1141,7 +1362,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text("در حال اجرای بک‌تست و محاسبه گزارش مالی؛ لطفاً صبر کنید...")
                 report = await asyncio.to_thread(
                     run_backtest, params["symbol"], params["tf"], params["months"],
-                    "COMBINED", update.effective_user.id, balance, value
+                    params.get("strategy", "COMBINED"), update.effective_user.id, balance, value
                 )
                 await update.message.reply_text(report, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت به بک‌تست", callback_data="menu_backtest")]]))
                 return
