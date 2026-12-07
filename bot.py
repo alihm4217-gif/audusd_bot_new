@@ -671,10 +671,12 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
         for ob in aligned_obs:
             lo, hi = ob["zone"]
             if direction == "BULLISH":
-                valid_touch = (float(last["Low"]) <= hi and float(last["Low"]) >= lo
+                # کل محدوده کندل باید با زون هم‌پوشانی داشته باشد؛ نفوذ سایه تا زیر کف OB
+                # اگر قیمت بالای زون بسته شود، رد معتبر/جمع‌آوری نقدینگی محسوب می‌شود.
+                valid_touch = (float(last["Low"]) <= hi and float(last["High"]) >= lo
                                and float(last["Close"]) > hi and float(last["Close"]) > float(last["Open"]))
             else:
-                valid_touch = (float(last["High"]) >= lo and float(last["High"]) <= hi
+                valid_touch = (float(last["High"]) >= lo and float(last["Low"]) <= hi
                                and float(last["Close"]) < lo and float(last["Close"]) < float(last["Open"]))
             if valid_touch:
                 ob_retest_confirmed = True
@@ -685,10 +687,12 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
         for zone in aligned_fvgs:
             lo, hi = zone["zone"]
             if direction == "BULLISH":
-                valid_touch = (float(last["Low"]) <= hi and float(last["Low"]) >= lo
+                # کل محدوده کندل باید با زون هم‌پوشانی داشته باشد؛ نفوذ سایه تا زیر کف OB
+                # اگر قیمت بالای زون بسته شود، رد معتبر/جمع‌آوری نقدینگی محسوب می‌شود.
+                valid_touch = (float(last["Low"]) <= hi and float(last["High"]) >= lo
                                and float(last["Close"]) > hi and float(last["Close"]) > float(last["Open"]))
             else:
-                valid_touch = (float(last["High"]) >= lo and float(last["High"]) <= hi
+                valid_touch = (float(last["High"]) >= lo and float(last["Low"]) <= hi
                                and float(last["Close"]) < lo and float(last["Close"]) < float(last["Open"]))
             if valid_touch:
                 fvg_retest_confirmed = True
@@ -845,6 +849,13 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
         "symbol": symbol, "tf": interval, "strategy": strategy, "atr": atr,
         "current_price": float(price),
         "pd_zone": pd_zone, "dealing_high": dealing_high, "dealing_low": dealing_low,
+        "direction": direction,
+        "direction_confirmed": bool(direction_confirmed),
+        "momentum_confirmed": bool(momentum_confirmed),
+        "zone_confirmation": bool(zone_confirmation),
+        "mtf_acceptable": bool(mtf_acceptable),
+        "late_entry_ok": bool(late_entry_ok),
+        "score_floor_pass": bool(score >= score_floor),
         "asof": str(work.index[-1])
     }
 
@@ -1092,10 +1103,11 @@ def generate_backtest_trade_chart(df, trade, tf):
 
 
 def simulate_multitarget_trade(df, start_idx, direction, entry, sl, targets, horizon=20):
-    """Close 10% at each TP; move stop to breakeven at TP2 and keep it there.
+    """Keep the full position open: targets are milestones, not partial exits.
 
-    After TP2, the remaining position exits on a confirmed opposite BOS/CHoCH.
-    If no reversal is confirmed, the fixed breakeven stop or the time limit applies.
+    At TP2 the stop moves to breakeven and remains fixed there. After TP2,
+    a confirmed opposite BOS/CHoCH closes the full position. If neither event
+    occurs, the breakeven stop or the time horizon closes the full position.
     """
     risk = abs(float(entry) - float(sl))
     if risk <= 0:
@@ -1103,8 +1115,6 @@ def simulate_multitarget_trade(df, start_idx, direction, entry, sl, targets, hor
     if direction not in ("BUY", "SELL"):
         raise ValueError("جهت معامله نامعتبر است")
 
-    remaining = 1.0
-    realized_r = 0.0
     hit_targets = []
     target_touch_indices = {}
     stop_moves = []
@@ -1121,7 +1131,7 @@ def simulate_multitarget_trade(df, start_idx, direction, entry, sl, targets, hor
         candle_high = float(candle["High"])
         candle_low = float(candle["Low"])
 
-        # A stop active before this candle is checked first; gaps receive a conservative fill.
+        # Stop active before this candle is checked first (conservative gap handling).
         if direction == "BUY":
             stop_hit = candle_low <= active_stop
             stop_fill = min(active_stop, candle_open) if stop_hit else active_stop
@@ -1129,13 +1139,11 @@ def simulate_multitarget_trade(df, start_idx, direction, entry, sl, targets, hor
             stop_hit = candle_high >= active_stop
             stop_fill = max(active_stop, candle_open) if stop_hit else active_stop
         if stop_hit:
-            realized_r += remaining * direction_sign * (float(stop_fill) - float(entry)) / risk
-            remaining = 0.0
             exit_idx, exit_price = j, float(stop_fill)
             exit_reason = "BREAK_EVEN_AFTER_TP2" if break_even_idx is not None else "SL"
             break
 
-        # Record all target touches on this candle. Ten percent of original size per target.
+        # Record milestone touches only; no volume is closed at TP1..TP10.
         if direction == "BUY":
             touched = [k for k, target in enumerate(targets, 1)
                        if k not in hit_targets and candle_high >= float(target)]
@@ -1143,25 +1151,14 @@ def simulate_multitarget_trade(df, start_idx, direction, entry, sl, targets, hor
             touched = [k for k, target in enumerate(targets, 1)
                        if k not in hit_targets and candle_low <= float(target)]
         for target_no in touched:
-            fraction = min(0.10, remaining)
-            target_price = float(targets[target_no - 1])
-            realized_r += fraction * target_no
-            remaining -= fraction
             hit_targets.append(target_no)
             target_touch_indices[target_no] = j
             if target_no == 2 and break_even_idx is None:
                 active_stop = float(entry)
                 break_even_idx = j
                 stop_moves.append({"after_tp": 2, "stop": active_stop, "type": "BREAK_EVEN"})
-            if remaining <= 1e-9:
-                remaining = 0.0
-                exit_idx, exit_price = j, target_price
-                exit_reason = f"TP{target_no}"
-                break
-        if remaining <= 1e-9:
-            break
 
-        # After TP2, a confirmed opposite-direction BOS/CHoCH closes the entire remainder.
+        # After TP2, close the entire position only on a confirmed opposite structure event.
         if break_even_idx is not None and j >= break_even_idx + 1 and j >= 12:
             try:
                 events, _, _ = _structure_events(df.iloc[:j + 1])
@@ -1170,32 +1167,23 @@ def simulate_multitarget_trade(df, start_idx, direction, entry, sl, targets, hor
                 latest_event = None
             reversal_direction = "BEARISH" if direction == "BUY" else "BULLISH"
             if latest_event and latest_event.get("direction") == reversal_direction:
-                close_fill = float(candle["Close"])
-                realized_r += remaining * direction_sign * (close_fill - float(entry)) / risk
-                remaining = 0.0
-                exit_idx, exit_price = j, close_fill
+                exit_price = float(candle["Close"])
+                exit_idx = j
                 exit_reason = f"REVERSAL_{latest_event.get('type', 'BOS_CHOCH')}"
                 break
 
-    if remaining > 1e-9:
-        final_close = float(df["Close"].iloc[exit_idx])
-        realized_r += remaining * direction_sign * (final_close - float(entry)) / risk
-        exit_price = final_close
-
-    if realized_r > 1e-9:
-        outcome = "WIN"
-    elif realized_r < -1e-9:
-        outcome = "LOSS"
-    else:
-        outcome = "UNRESOLVED"
+    # The complete position is closed at the stop, confirmed reversal, or horizon.
+    final_close = float(exit_price)
+    realized_r = direction_sign * (final_close - float(entry)) / risk
     return {
-        "outcome": outcome, "exit_idx": exit_idx, "exit_price": exit_price,
+        "outcome": "WIN" if realized_r > 1e-9 else ("LOSS" if realized_r < -1e-9 else "UNRESOLVED"),
+        "exit_idx": exit_idx, "exit_price": final_close,
         "r_multiple": float(realized_r), "targets_hit": hit_targets,
         "target_touch_indices": target_touch_indices,
         "max_tp_reached": max(hit_targets, default=0), "exit_reason": exit_reason,
         "active_stop": float(active_stop), "stop_moves": stop_moves,
         "break_even_idx": break_even_idx,
-        "remaining_fraction": float(remaining),
+        "remaining_fraction": 0.0,
     }
 
 
@@ -1265,6 +1253,7 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
         # فیلتر مومنتوم با آستانه هر استراتژی هماهنگ است؛ PROP از 0.6 ATR استفاده می‌کند.
         precomputed = add_indicators(df)
         candidate_bars = 0
+        skipped_momentum_prefilter = 0
         skipped_mtf_unavailable = 0
         skipped_mtf_mixed = 0
         skipped_mtf_conflict = 0
@@ -1272,6 +1261,12 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
         rejected_wait = 0
         skipped_entry_gap = 0
         score_samples = []
+        direction_candidates = {"BUY": 0, "SELL": 0}
+        rejection_diagnostics = {
+            side: {key: 0 for key in ("trend", "momentum", "zone", "mtf", "distance", "score")}
+            for side in ("BUY", "SELL")
+        }
+        no_structure_direction = 0
         # هر سیگنال با پنجره آینده حداکثر 20 کندل ارزیابی می‌شود.
         i = max(220, test_start_idx)
         last_exit = -1
@@ -1283,6 +1278,7 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
             pre_atr = float(pre["ATR"]) if np.isfinite(pre["ATR"]) else 0.0
             momentum_floor = 0.35 if strategy == "PROP" else 0.5
             if pre_atr <= 0 or abs(float(pre["Close"] - pre["Open"])) < momentum_floor * pre_atr:
+                skipped_momentum_prefilter += 1
                 i += 1
                 continue
             candidate_bars += 1
@@ -1291,25 +1287,44 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
             try:
                 signal_close_time = hist.index[-1] + timeframe_delta(tf)
                 mtf_at_signal = historical_mtf_context(mtf_4h, mtf_1h, signal_close_time)
-                if mtf_at_signal == "UNAVAILABLE":
-                    skipped_mtf_unavailable += 1
-                    i += 1
-                    continue
-                if mtf_at_signal == "CONFLICT":
-                    skipped_mtf_conflict += 1
-                    i += 1
-                    continue
-                if mtf_at_signal == "MIXED" and strategy != "PROP":
-                    skipped_mtf_mixed += 1
-                    i += 1
-                    continue
-                if mtf_at_signal == "MIXED" and strategy == "PROP":
-                    allowed_mtf_mixed += 1
                 sd = analyze_dataframe(hist, symbol, tf, strategy, settings, mtf=mtf_at_signal, drop_last=False)
             except Exception:
                 i += 1
                 continue
             score_samples.append(float(sd.get("score", 0)))
+            candidate_direction = sd.get("direction")
+            candidate_side = "BUY" if candidate_direction == "BULLISH" else ("SELL" if candidate_direction == "BEARISH" else None)
+            if candidate_side:
+                direction_candidates[candidate_side] += 1
+                checks = {
+                    "trend": sd.get("direction_confirmed", False),
+                    "momentum": sd.get("momentum_confirmed", False),
+                    "zone": sd.get("zone_confirmation", False),
+                    "mtf": sd.get("mtf_acceptable", False),
+                    "distance": sd.get("late_entry_ok", False),
+                    "score": sd.get("score_floor_pass", False),
+                }
+                for key, passed in checks.items():
+                    if not passed:
+                        rejection_diagnostics[candidate_side][key] += 1
+            else:
+                no_structure_direction += 1
+
+            # Count MTF exclusions only after measuring the underlying structural direction.
+            if mtf_at_signal == "UNAVAILABLE":
+                skipped_mtf_unavailable += 1
+                i += 1
+                continue
+            if mtf_at_signal == "CONFLICT":
+                skipped_mtf_conflict += 1
+                i += 1
+                continue
+            if mtf_at_signal == "MIXED" and strategy != "PROP":
+                skipped_mtf_mixed += 1
+                i += 1
+                continue
+            if mtf_at_signal == "MIXED" and strategy == "PROP":
+                allowed_mtf_mixed += 1
             if sd["signal"] not in ("BUY", "SELL"):
                 rejected_wait += 1
                 i += 1
@@ -1518,12 +1533,15 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
             "🧭 ۶) کیفیت داده و ارزیابی سیگنال‌ها\n"
             f"کندل‌های بررسی‌شده: {len(df)}\n"
             f"سیگنال‌های معتبر: {len(trades)}  |  رد به‌علت گپ ورود: {skipped_entry_gap}\n"
-            f"کندل‌های دارای مومنتوم کافی: {candidate_bars}  |  بدون سیگنال: {rejected_wait}\n"
+            f"کندل‌های عبورکرده از فیلتر اولیه مومنتوم: {candidate_bars}  |  ردشده در فیلتر اولیه: {skipped_momentum_prefilter}  |  بدون سیگنال: {rejected_wait}\n"
             f"نبود تاریخچه MTF: {skipped_mtf_unavailable}  |  MTF مختلط ردشده: {skipped_mtf_mixed}\n"
             f"تضاد 4H/1H: {skipped_mtf_conflict}  |  MTF مختلط پذیرفته‌شده: {allowed_mtf_mixed}\n"
+            f"نامزدهای ساختاری BUY: {direction_candidates['BUY']}  |  SELL: {direction_candidates['SELL']}  |  بدون جهت ساختاری: {no_structure_direction}\n"
+            f"موانع BUY (تعداد رد هر شرط؛ ممکن است هم‌پوشانی داشته باشند): روند {rejection_diagnostics['BUY']['trend']}، مومنتوم {rejection_diagnostics['BUY']['momentum']}، زون {rejection_diagnostics['BUY']['zone']}، MTF {rejection_diagnostics['BUY']['mtf']}، فاصله {rejection_diagnostics['BUY']['distance']}، امتیاز {rejection_diagnostics['BUY']['score']}\n"
+            f"موانع SELL (تعداد رد هر شرط؛ ممکن است هم‌پوشانی داشته باشند): روند {rejection_diagnostics['SELL']['trend']}، مومنتوم {rejection_diagnostics['SELL']['momentum']}، زون {rejection_diagnostics['SELL']['zone']}، MTF {rejection_diagnostics['SELL']['mtf']}، فاصله {rejection_diagnostics['SELL']['distance']}، امتیاز {rejection_diagnostics['SELL']['score']}\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             "⚙️ ۷) قوانین مدیریت معامله\n"
-            "در هر تارگت ۱۰٪ حجم اولیه بسته می‌شود. پس از TP2 استاپ به نقطه ورود منتقل می‌شود و تا پایان همان‌جا می‌ماند. پس از TP2، با تأیید BOS/CHoCH مخالف، کل حجم باقی‌مانده بسته می‌شود. در نبود برگشت تأییدشده، استاپ BE یا محدودیت ۲۰ کندل اعمال می‌شود.\n"
+            "در TP1 تا TP10 هیچ بخشی از حجم بسته نمی‌شود؛ تارگت‌ها فقط برای ثبت بیشترین پیشروی قیمت هستند. با لمس TP2 استاپ به نقطه ورود منتقل می‌شود و تا خروج ثابت می‌ماند. پس از TP2، اولین BOS/CHoCH مخالفِ تأییدشده کل حجم را می‌بندد؛ در غیر این صورت استاپ BE یا محدودیت ۲۰ کندل اعمال می‌شود.\n"
             "هزینه اسپرد، کمیسیون، سوآپ و لغزش قیمت لحاظ نشده‌اند؛ نتایج تخمینی‌اند."
             + risk_guard_note
         )
