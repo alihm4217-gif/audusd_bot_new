@@ -450,7 +450,7 @@ def detect_recent_structure(df, max_age=30):
     return latest["direction"], {k: v for k, v in latest.items() if k != "idx"}, swing_high, swing_low
 
 
-def detect_order_blocks(df, lookback=LOOKBACK_ZONES, max_zones=8):
+def detect_order_blocks(df, lookback=LOOKBACK_ZONES, max_zones=12):
     """Detect structure-confirmed OBs with a practical displacement threshold.
 
     The prior implementation required a 1.2-ATR candle and searched only three
@@ -475,12 +475,13 @@ def detect_order_blocks(df, lookback=LOOKBACK_ZONES, max_zones=8):
             continue
         body = abs(float(candle["Close"] - candle["Open"]))
         candle_range = float(candle["High"] - candle["Low"])
-        # پذیرش جابه‌جایی معتبر با بدنه 0.8 ATR یا دامنه 1.2 ATR.
-        if body < 0.8 * atr and candle_range < 1.2 * atr:
+        # شکست ساختار خودش تأیید اصلی است؛ آستانه جابه‌جایی را طوری می‌گیریم
+        # که OBهای معتبر با حرکت چندکندلی از دست نروند.
+        if body < 0.5 * atr and candle_range < 0.8 * atr:
             continue
-        # آخرین کندل مخالف در پنج کندل قبل از شکست ساختار.
+        # آخرین کندل مخالف در هفت کندل قبل از شکست ساختار.
         source_idx = None
-        for j in range(impulse_idx - 1, max(impulse_idx - 6, -1), -1):
+        for j in range(impulse_idx - 1, max(impulse_idx - 8, -1), -1):
             source = df.iloc[j]
             opposite = (source["Close"] < source["Open"] if direction == "Bullish"
                         else source["Close"] > source["Open"])
@@ -887,18 +888,24 @@ def generate_chart(df, sd):
         right_x = last_x + 5
         ax.set_xlim(-1, right_x)
 
-        for ob in sd["obs"]:
-            x0 = ob["idx"] - start_global
-            if 0 <= x0 < len(plot_data):
+        for ob in sd.get("obs", []):
+            # اگر کندل مبدأ OB قدیمی‌تر از پنجره نمودار باشد، زون معتبر را
+            # از لبه چپ نمودار رسم می‌کنیم؛ در غیر این صورت اصلاً دیده نمی‌شد.
+            x0 = max(0, int(ob["idx"]) - start_global)
+            if x0 < len(plot_data):
                 low, high = ob["zone"]
                 color = "#2563eb" if ob["type"] == "Bullish" else "#6b7280"
                 ax.add_patch(patches.Rectangle((x0, low), right_x-x0, high-low,
                     linewidth=0.9, edgecolor=color, facecolor=color, alpha=0.10, zorder=1))
                 ax.text(x0 + 1, (low+high)/2, f"{ob['type']} OB · {ob['status']}", fontsize=6,
                     color=color, va="center", ha="left", zorder=4)
-        for fvg in sd["fvgs"]:
-            x0 = fvg["idx"] - start_global
-            if 0 <= x0 < len(plot_data):
+        if not sd.get("obs"):
+            ax.text(0.01, 0.98, "No valid OB in lookback", transform=ax.transAxes,
+                    fontsize=7, color="#6b7280", ha="left", va="top",
+                    bbox={"facecolor": "white", "edgecolor": "#d1d5db", "alpha": 0.85})
+        for fvg in sd.get("fvgs", []):
+            x0 = max(0, int(fvg["idx"]) - start_global)
+            if x0 < len(plot_data):
                 low, high = fvg["zone"]
                 color = "#2563eb" if fvg["type"] == "Bullish" else "#6b7280"
                 ax.add_patch(patches.Rectangle((x0, low), right_x-x0, high-low,
@@ -962,14 +969,22 @@ def generate_backtest_trade_chart(df, trade, tf):
         local_entry = entry_idx - left
         local_exit = exit_idx - left
         right_x = len(plot_data) - 1
-        levels = ((trade["entry"], "ENTRY", "#2563eb"),
-                  (trade["sl"], "STOP LOSS", "#dc2626"),
-                  (trade["tp"], "TAKE PROFIT", "#16a34a"))
-        for price, label, color in levels:
-            ax.axhline(price, color=color, linewidth=1.0, linestyle="--", alpha=0.9)
-            ax.text(right_x, price, f" {label} {price:.{trade['digits']}f} ", fontsize=7,
+        levels = [(trade["entry"], "ENTRY", "#2563eb", 1.0),
+                  (trade["sl"], "SL اولیه", "#dc2626", 1.0)]
+        active_stop = float(trade.get("active_stop", trade["sl"]))
+        if abs(active_stop - float(trade["sl"])) > 1e-12:
+            levels.append((active_stop, "SL متحرک", "#d97706", 0.95))
+        max_reached = int(trade.get("max_tp_reached", 0))
+        visible_targets = {1, 2, 3, max_reached}
+        for target_no, target_price in enumerate(trade.get("tps", []), start=1):
+            if target_no in visible_targets:
+                levels.append((target_price, f"TP{target_no}", "#16a34a", 0.48))
+        for price, label, color, alpha in levels:
+            ax.axhline(price, color=color, linewidth=0.9 if label.startswith("TP") else 1.1,
+                       linestyle=":" if label.startswith("TP") else "--", alpha=alpha)
+            ax.text(right_x, price, f" {label} {price:.{trade['digits']}f} ", fontsize=5.5,
                     color="white", ha="right", va="bottom",
-                    bbox={"facecolor": color, "edgecolor": "none", "alpha": 0.9})
+                    bbox={"facecolor": color, "edgecolor": "none", "alpha": max(alpha, 0.75)})
         ax.scatter([local_entry], [trade["entry"]], marker="^" if trade["direction"] == "BUY" else "v",
                    s=65, color="#2563eb", zorder=6)
         exit_price = float(trade.get("exit_price", df["Close"].iloc[exit_idx]))
@@ -987,6 +1002,115 @@ def generate_backtest_trade_chart(df, trade, tf):
     finally:
         if fig is not None:
             plt.close(fig)
+
+
+def simulate_multitarget_trade(df, start_idx, direction, entry, sl, targets, horizon=20):
+    """Simulate partial TP exits with a break-even stop at TP2 and a TP-trailing stop thereafter.
+
+    10% of the original position is closed at each target. Once TP2 is reached,
+    the stop for the remaining position moves to entry. From TP3 onward, it trails
+    the most recently reached target, so a pullback to TP3 after reaching TP3
+    closes the remaining position at TP3 (and likewise for later targets).
+
+    A stop already active at the start of a candle is checked before targets.
+    Stop changes caused by targets on a candle become active on the next candle,
+    avoiding assumptions about intrabar price order. If stop and a new target are
+    both touched in the same candle, the previously active stop is conservatively
+    assumed to have filled first.
+    """
+    risk = abs(float(entry) - float(sl))
+    if risk <= 0:
+        raise ValueError("فاصله استاپ معتبر نیست")
+    if direction not in ("BUY", "SELL"):
+        raise ValueError("جهت معامله نامعتبر است")
+
+    remaining = 1.0
+    realized_r = 0.0
+    hit_targets = []
+    stop_moves = []
+    active_stop = float(sl)
+    exit_idx = min(start_idx + horizon - 1, len(df) - 1)
+    exit_price = float(df["Close"].iloc[exit_idx])
+    exit_reason = "TIME_LIMIT"
+    direction_sign = 1.0 if direction == "BUY" else -1.0
+
+    for j in range(start_idx, min(start_idx + horizon, len(df))):
+        candle = df.iloc[j]
+        candle_open = float(candle["Open"])
+        candle_high = float(candle["High"])
+        candle_low = float(candle["Low"])
+
+        # Stop that was active before this candle. A gap through the stop is
+        # filled at the worse opening price; otherwise at the stop level.
+        if direction == "BUY":
+            stop_hit = candle_low <= active_stop
+            stop_fill = min(active_stop, candle_open) if stop_hit else active_stop
+        else:
+            stop_hit = candle_high >= active_stop
+            stop_fill = max(active_stop, candle_open) if stop_hit else active_stop
+
+        if stop_hit:
+            realized_r += remaining * direction_sign * (stop_fill - float(entry)) / risk
+            remaining = 0.0
+            exit_idx, exit_price = j, float(stop_fill)
+            if len(hit_targets) >= 2 and active_stop == float(entry):
+                exit_reason = "BREAK_EVEN_AFTER_TP2"
+            elif len(hit_targets) >= 3:
+                exit_reason = f"TRAILING_TP{max(hit_targets)}"
+            else:
+                exit_reason = "SL"
+            break
+
+        # Targets are processed in ascending order. Any new trailing stop
+        # becomes active only from the next candle.
+        if direction == "BUY":
+            touched = [k for k, target in enumerate(targets, 1)
+                       if k not in hit_targets and candle_high >= float(target)]
+        else:
+            touched = [k for k, target in enumerate(targets, 1)
+                       if k not in hit_targets and candle_low <= float(target)]
+
+        for target_no in touched:
+            fraction = min(0.10, remaining)
+            target_price = float(targets[target_no - 1])
+            realized_r += fraction * target_no
+            remaining -= fraction
+            hit_targets.append(target_no)
+
+            if target_no == 2:
+                active_stop = float(entry)
+                stop_moves.append({"after_tp": 2, "stop": active_stop, "type": "BREAK_EVEN"})
+            elif target_no >= 3:
+                active_stop = target_price
+                stop_moves.append({"after_tp": target_no, "stop": active_stop, "type": "TRAILING_TP"})
+
+            if remaining <= 1e-9:
+                remaining = 0.0
+                exit_idx = j
+                exit_price = target_price
+                exit_reason = f"TP{target_no}"
+                break
+        if remaining <= 1e-9:
+            break
+
+    if remaining > 1e-9:
+        final_close = float(df["Close"].iloc[exit_idx])
+        realized_r += remaining * direction_sign * (final_close - float(entry)) / risk
+        exit_price = final_close
+
+    if realized_r > 1e-9:
+        outcome = "WIN"
+    elif realized_r < -1e-9:
+        outcome = "LOSS"
+    else:
+        outcome = "UNRESOLVED"
+    return {
+        "outcome": outcome, "exit_idx": exit_idx, "exit_price": exit_price,
+        "r_multiple": float(realized_r), "targets_hit": hit_targets,
+        "max_tp_reached": max(hit_targets, default=0), "exit_reason": exit_reason,
+        "active_stop": float(active_stop), "stop_moves": stop_moves,
+        "remaining_fraction": float(remaining),
+    }
 
 
 def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0, risk_pct=1.0):
@@ -1060,6 +1184,7 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
         skipped_mtf_conflict = 0
         allowed_mtf_mixed = 0
         rejected_wait = 0
+        skipped_entry_gap = 0
         score_samples = []
         # هر سیگنال با پنجره آینده حداکثر 20 کندل ارزیابی می‌شود.
         i = max(220, test_start_idx)
@@ -1105,36 +1230,31 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
                 continue
             # ورود در Open کندل بعدی؛ از استفاده خوش‌بینانه از Close سیگنال جلوگیری می‌شود.
             entry = float(df["Open"].iloc[i+1])
-            risk = float(settings.get("atr_mult", 1.5)) * float(sd["atr"])
-            if sd["signal"] == "BUY":
-                sl, tp = entry - risk, entry + 2*risk
-            else:
-                sl, tp = entry + risk, entry - 2*risk
-            if entry is None or sl is None or tp is None:
+            signal_reference = float(sd.get("current_price", hist["Close"].iloc[-1]))
+            signal_atr = float(sd["atr"])
+            # اگر بازار بین بسته‌شدن کندل سیگنال و اجرای واقعی بیش از 0.25 ATR
+            # گپ بزند، ورود دیرهنگام/بدقیمت حذف می‌شود.
+            entry_gap_atr = abs(entry - signal_reference) / signal_atr if signal_atr > 0 else float("inf")
+            if entry_gap_atr > 0.25:
+                skipped_entry_gap += 1
                 i += 1
                 continue
-            if risk <= 0:
+            risk = float(settings.get("atr_mult", 1.5)) * signal_atr
+            if entry is None or risk <= 0:
                 i += 1
                 continue
-            outcome, exit_idx = "UNRESOLVED", None
-            for j in range(i+1, min(i+21, len(df))):
-                candle = df.iloc[j]
-                if sd["signal"] == "BUY":
-                    sl_hit, tp_hit = candle["Low"] <= sl, candle["High"] >= tp
-                else:
-                    sl_hit, tp_hit = candle["High"] >= sl, candle["Low"] <= tp
-                if sl_hit and tp_hit:
-                    outcome = "AMBIGUOUS_SL_FIRST"  # در یک کندل ترتیب مشخص نیست؛ محافظه‌کارانه باخت
-                    exit_idx = j
-                    break
-                if sl_hit:
-                    outcome, exit_idx = "LOSS", j
-                    break
-                if tp_hit:
-                    outcome, exit_idx = "WIN", j
-                    break
             direction = sd["signal"]
-            actual_exit_idx = exit_idx if exit_idx is not None else min(i+20, len(df)-1)
+            if direction == "BUY":
+                sl = entry - risk
+                tps = [entry + risk * multiple for multiple in range(1, 11)]
+            else:
+                sl = entry + risk
+                tps = [entry - risk * multiple for multiple in range(1, 11)]
+            simulation = simulate_multitarget_trade(
+                df, i + 1, direction, entry, sl, tps, horizon=20
+            )
+            outcome = simulation["outcome"]
+            actual_exit_idx = simulation["exit_idx"]
             digits = int(sd.get("digits", 5))
             trade_reasons = list(sd.get("reasons", []))
             if sd.get("bos"):
@@ -1143,9 +1263,15 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
                 trade_reasons.append(f"Sweep نقدینگی: {sd['liquidity_sweep'].get('type', 'تأییدشده')}")
             trades.append({
                 "stamp": sd["asof"], "outcome": outcome, "score": sd["score"],
-                "direction": direction, "entry": entry, "sl": sl, "tp": tp,
+                "direction": direction, "entry": entry, "sl": sl, "tp": tps[0], "tps": tps,
                 "entry_idx": i + 1, "exit_idx": actual_exit_idx,
-                "exit_price": (tp if outcome == "WIN" else sl if outcome in ("LOSS", "AMBIGUOUS_SL_FIRST") else float(df["Close"].iloc[actual_exit_idx])),
+                "exit_price": simulation["exit_price"], "r_multiple": simulation["r_multiple"],
+                "targets_hit": simulation["targets_hit"],
+                "max_tp_reached": simulation["max_tp_reached"],
+                "exit_reason": simulation["exit_reason"],
+                "active_stop": simulation["active_stop"],
+                "stop_moves": simulation["stop_moves"],
+                "remaining_fraction": simulation["remaining_fraction"],
                 "reasons": trade_reasons, "symbol": symbol, "digits": digits,
                 "trend": sd.get("trend", "نامشخص"), "mtf": sd.get("mtf", "نامشخص"),
                 "pd_zone": sd.get("pd_zone", "نامشخص"),
@@ -1187,23 +1313,20 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
                     prop_skipped_trades += 1
                     continue
             executed_trades.append(trade)
+            trade_r = float(trade.get("r_multiple", 0.0))
+            total_r += trade_r
+            side_stats[direction]["r"] += trade_r
             if outcome == "WIN":
                 wins += 1
-                total_r += 2.0
                 side_stats[direction]["wins"] += 1
-                side_stats[direction]["r"] += 2.0
-            elif outcome in ("LOSS", "AMBIGUOUS_SL_FIRST"):
+            elif outcome == "LOSS":
                 losses += 1
-                total_r -= 1.0
-                if outcome == "AMBIGUOUS_SL_FIRST":
-                    ambiguous += 1
                 side_stats[direction]["losses"] += 1
-                side_stats[direction]["r"] -= 1.0
             else:
                 unresolved += 1
                 continue
             risk_cash = equity * float(risk_pct) / 100.0
-            equity += risk_cash * (2.0 if outcome == "WIN" else -1.0)
+            equity += risk_cash * trade_r
             peak_equity = max(peak_equity, equity)
             dd_cash = peak_equity - equity
             dd_pct = (dd_cash / peak_equity * 100.0) if peak_equity > 0 else 0.0
@@ -1236,40 +1359,31 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
             n = stats["wins"] + stats["losses"]
             wr = stats["wins"] / n * 100.0 if n else 0.0
             return f"{label}: {n} معامله | برد {stats['wins']} | باخت {stats['losses']} | Win Rate {wr:.1f}% | {stats['r']:+.1f}R"
+        tp_distribution = " | ".join(
+            f"TP{k}: {sum(1 for t in executed_trades if t.get('max_tp_reached', 0) >= k)}"
+            for k in range(1, 11)
+        )
         report = (f"🧪 گزارش بک‌تست {symbol} | {tf} | {months} ماه\n\n"
                 f"کندل‌های بررسی‌شده: {len(df)}\nمعاملات اجراشده: {len(executed_trades)} از {len(trades)} سیگنال\n"
                 f"معاملات بسته‌شده: {closed}\n✅ برد: {wins}\n❌ باخت: {losses}\n"
-                f"⚠️ برخورد هم‌زمان SL/TP (با فرض SL): {ambiguous}\n⏳ بدون نتیجه در افق ۲۰ کندل: {unresolved}\n"
+                f"⏳ بدون نتیجه قطعی: {unresolved}\n"
                 f"📈 Win Rate معاملات بسته‌شده: {win_rate:.1f}%\n"
-                f"📐 بازده خالص: {total_r:+.1f}R\n\n"
+                f"📐 بازده خالص: {total_r:+.2f}R\n"
+                f"🎯 تعداد معاملاتی که هر تارگت را لمس کردند:\n{tp_distribution}\n"
+                f"🚫 ورودهای حذف‌شده به‌علت گپ بیش از 0.25 ATR: {skipped_entry_gap}\n\n"
                 f"📊 تفکیک جهت معاملات\n{side_line('🟦 BUY', side_stats['BUY'])}\n{side_line('🟥 SELL', side_stats['SELL'])}\n\n"
                 f"💼 گزارش سرمایه (ریسک مرکب)\nسرمایه اولیه: ${initial_balance:,.2f}\n"
                 f"ریسک هر معامله: {risk_pct:g}%\nسرمایه نهایی تخمینی: ${equity:,.2f}\n"
                 f"سود/زیان خالص: ${equity-initial_balance:+,.2f} ({(equity/initial_balance-1)*100:+.2f}%)\n"
                 f"حداکثر افت سرمایه: ${max_dd_cash:,.2f} ({max_dd_pct:.2f}%)\n\n"
-                "⚠️ محاسبه سرمایه بر پایه ریسک درصدی از موجودی جاری، برد +2R و باخت -1R است. اسپرد، کمیسیون، سوآپ، لغزش قیمت و تفاوت ارزش پیپ نمادها لحاظ نشده‌اند؛ نتیجه تخمینی است و تضمین عملکرد واقعی نیست."
+                "⚠️ مدل خروج: در هر تارگت ۱۰٪ حجم بسته می‌شود؛ پس از TP2 استاپ حجم باقی‌مانده به نقطه ورود منتقل می‌شود؛ از TP3 به بعد استاپ روی آخرین TP لمس‌شده قرار می‌گیرد و با برگشت قیمت به آن سطح، کل حجم باقی‌مانده بسته می‌شود. تغییر استاپ از کندل بعدی فعال است. اگر تا ۲۰ کندل خروجی رخ ندهد، باقی‌مانده با قیمت بسته‌شدن کندل آخر ارزش‌گذاری می‌شود. اسپرد، کمیسیون، سوآپ و لغزش قیمت لحاظ نشده‌اند؛ نتیجه تخمینی است."
                 + risk_guard_note)
-        # حداکثر ۱۰ معامله آخر برای جلوگیری از ارسال انبوه عکس در تلگرام.
-        chart_payloads = []
-        chartable = [t for t in executed_trades if t.get("exit_idx") is not None]
-        for trade in chartable[-10:]:
-            chart = generate_backtest_trade_chart(df, trade, tf)
-            if chart is None:
-                continue
-            result_fa = "برد" if trade["outcome"] == "WIN" else ("باخت" if trade["outcome"] in ("LOSS", "AMBIGUOUS_SL_FIRST") else "بدون نتیجه")
-            reasons_text = "\n".join(f"• {r}" for r in trade["reasons"][:5]) or "• دلیل ثبت‌شده‌ای موجود نیست"
-            caption = (f"📊 بررسی معامله بک‌تست | {trade['symbol']} | {tf}\n"
-                       f"جهت: {trade['direction']} | نتیجه: {result_fa}\n"
-                       f"ورود: {trade['entry']:.{trade['digits']}f}\n"
-                       f"حد سود (TP): {trade['tp']:.{trade['digits']}f}\n"
-                       f"حد ضرر (SL): {trade['sl']:.{trade['digits']}f}\n"
-                       f"امتیاز ستاپ: {trade['score']}/100\n"
-                       f"روند: {trade['trend']} | MTF: {trade['mtf']} | ناحیه: {trade['pd_zone']}\n\n"
-                       f"دلایل ورود:\n{reasons_text}")
-            chart_payloads.append((chart, caption))
+        # حداکثر ۲۰ معامله آخر در دو صفحه ۱۰تایی؛ عکس‌ها هنگام درخواست صفحه ساخته می‌شوند.
+        chartable = list(reversed([t for t in executed_trades if t.get("exit_idx") is not None][-20:]))
         if chartable:
-            report += f"\n\n🖼️ نمودار معاملات: عکس {min(len(chartable), 10)} معامله آخر پس از گزارش ارسال می‌شود."
-        return report, chart_payloads
+            report += (f"\n\n🖼️ نمودار {len(chartable)} معامله آخر آماده است؛ "
+                       "هر صفحه حداکثر ۱۰ معامله را نشان می‌دهد.")
+        return report, df, chartable, tf
     except Exception as exc:
         log.exception("Backtest failed")
         return f"❌ خطا در بک‌تست: {exc}"
@@ -1327,6 +1441,40 @@ def generate_message(sd):
                   f"🎯 TP10: `{fmt(tps[9])}`"]
     # خروجی به‌صورت متن ساده ارسال می‌شود؛ نشانه‌های Markdown نباید به‌صورت خام دیده شوند.
     return "\n".join(lines).replace("**", "").replace("`", "")
+
+
+async def send_backtest_trade_page(message, context, page):
+    """Send one 10-trade page from the latest cached backtest result."""
+    result = context.user_data.get("bt_result")
+    if not result:
+        await message.reply_text("نتیجه بک‌تست قبلی در دسترس نیست؛ لطفاً بک‌تست را دوباره اجرا کنید.")
+        return
+    df, trades, tf = result
+    start = page * 10
+    selected = trades[start:start + 10]
+    if not selected:
+        await message.reply_text("معامله دیگری در این صفحه وجود ندارد.")
+        return
+    await message.reply_text(f"📄 صفحه {page + 1} بک‌تست | معاملات {start + 1} تا {start + len(selected)}")
+    for trade_number, trade in enumerate(selected, start=start + 1):
+        chart = await asyncio.to_thread(generate_backtest_trade_chart, df, trade, tf)
+        if chart is None:
+            continue
+        result_fa = "برد" if trade["outcome"] == "WIN" else ("باخت" if trade["outcome"] == "LOSS" else "بدون نتیجه")
+        reached = f"TP{trade['max_tp_reached']}" if trade.get("max_tp_reached", 0) else "هیچ تارگتی لمس نشد"
+        targets_text = " | ".join(
+            f"TP{k}:{price:.{trade['digits']}f}" for k, price in enumerate(trade.get("tps", []), 1)
+        )
+        reasons_text = "\n".join(f"• {r}" for r in trade["reasons"][:4]) or "• دلیل ثبت‌شده‌ای موجود نیست"
+        caption = (f"📊 معامله شماره {trade_number} | {trade['symbol']} | {tf}\n"
+                   f"جهت: {trade['direction']} | نتیجه: {result_fa} | بازده: {trade.get('r_multiple', 0):+.2f}R\n"
+                   f"ورود: {trade['entry']:.{trade['digits']}f} | SL: {trade['sl']:.{trade['digits']}f}\n"
+                   f"بالاترین تارگت لمس‌شده: {reached}\n{targets_text}\n"
+                   f"خروج: {trade.get('exit_reason', 'نامشخص')} | استاپ نهایی: {trade.get('active_stop', trade['sl']):.{trade['digits']}f}\n"
+                   f"امتیاز: {trade['score']}/100 | روند: {trade['trend']} | MTF: {trade['mtf']}\n"
+                   f"دلایل ورود:\n{reasons_text}")
+        await message.reply_photo(photo=chart, caption=caption[:1024])
+        chart.close()
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1438,6 +1586,24 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             conn.execute("INSERT INTO journal(user_id,date,symbol,tf,strategy,signal,entry,sl,tp1,tp2,tp3,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (uid, datetime.now(timezone.utc).isoformat(), sd["symbol"], sd["tf"], sd["strategy"], sd["signal"], sd["entry"], sd["sl"], sd["tp1"], sd["tp2"], sd["tp3"], "Pending" if sd["signal"] in ("BUY", "SELL") else "WAIT"))
         await q.answer("در ژورنال ثبت شد")
+    elif data.startswith("btpage_"):
+        try:
+            page = int(data.split("_", 1)[1])
+        except (ValueError, IndexError):
+            await q.message.reply_text("شماره صفحه معتبر نیست.")
+            return
+        page_buttons = []
+        total_trades = len(context.user_data.get("bt_result", (None, [], None))[1])
+        if page > 0:
+            page_buttons.append([InlineKeyboardButton("صفحه قبل: معاملات ۱ تا ۱۰", callback_data="btpage_0")])
+        elif total_trades > 10:
+            page_buttons.append([InlineKeyboardButton("صفحه بعدی: معاملات ۱۱ تا ۲۰", callback_data="btpage_1")])
+        page_buttons.append([InlineKeyboardButton("بازگشت به بک‌تست", callback_data="menu_backtest")])
+        try:
+            await q.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(page_buttons))
+        except Exception:
+            log.debug("Backtest page navigation markup update skipped")
+        await send_backtest_trade_page(q.message, context, page)
     elif data.startswith("bt_"):
         await show_backtest_timeframes(q, data[3:])
     elif data.startswith("btm_"):
@@ -1663,15 +1829,19 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     run_backtest, params["symbol"], params["tf"], params["months"],
                     params.get("strategy", "COMBINED"), update.effective_user.id, balance, value
                 )
-                if isinstance(report, tuple):
-                    report_text, trade_charts = report
+                if isinstance(report, tuple) and len(report) == 4:
+                    report_text, bt_df, bt_trades, bt_tf = report
+                    context.user_data["bt_result"] = (bt_df, bt_trades, bt_tf)
+                    buttons = []
+                    if len(bt_trades) > 10:
+                        buttons.append([InlineKeyboardButton("صفحه بعدی: معاملات ۱۱ تا ۲۰", callback_data="btpage_1")])
+                    buttons.append([InlineKeyboardButton("بازگشت به بک‌تست", callback_data="menu_backtest")])
+                    await update.message.reply_text(report_text, reply_markup=InlineKeyboardMarkup(buttons))
+                    if bt_trades:
+                        await send_backtest_trade_page(update.message, context, 0)
                 else:
-                    report_text, trade_charts = report, []
-                await update.message.reply_text(report_text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت به بک‌تست", callback_data="menu_backtest")]]))
-                for chart_buffer, caption in trade_charts:
-                    chart_buffer.seek(0)
-                    await update.message.reply_photo(photo=chart_buffer, caption=caption[:1024])
-                    chart_buffer.close()
+                    report_text = report if isinstance(report, str) else str(report)
+                    await update.message.reply_text(report_text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت به بک‌تست", callback_data="menu_backtest")]]))
                 return
         except (ValueError, TypeError):
             await update.message.reply_text("لطفاً عدد معتبر و بزرگ‌تر از صفر وارد کنید.")
@@ -1758,7 +1928,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     jq = app.job_queue
     if jq is None:
-        raise RuntimeError("python-telegram-bot[job-queue] نصب نشده یا JobQueue در دسترس نیست")
+        raise RuntimeError("JobQueue در دسترس نیست. در Railway مطمئن شوید فایل requirements.txt نصب شده و شامل python-telegram-bot[job-queue] و APScheduler است؛ سپس Deploy را با پاک‌سازی کش بیلد انجام دهید. نسخه python-telegram-bot را جداگانه با نام telegram نصب نکنید.")
     jq.run_repeating(auto_scanner_job, interval=60, first=15)
     jq.run_repeating(live_tracker_job, interval=60, first=20)
     jq.run_daily(daily_report_job, time=time(hour=23, minute=0, tzinfo=timezone.utc))
