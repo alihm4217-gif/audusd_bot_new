@@ -339,21 +339,37 @@ def add_indicators(df):
 
 
 def _zone_state(df, origin_idx, lower, upper, direction):
-    """Fresh: no later overlap; Touched: partial mitigation; fully crossed zones are excluded."""
+    """Fresh = untouched; Touched = touched and rejected back with trend.
+
+    A wick that runs through the distal edge invalidates the block. A mere overlap
+    without a rejection is Pending and is deliberately not treated as a valid retest.
+    """
     later = df.iloc[origin_idx + 1:]
     if later.empty:
         return "Fresh"
     touched = False
+    rejected = False
     for _, candle in later.iterrows():
-        overlaps = candle["Low"] <= upper and candle["High"] >= lower
+        low, high = float(candle["Low"]), float(candle["High"])
+        close, opn = float(candle["Close"]), float(candle["Open"])
+        overlaps = low <= upper and high >= lower
         if not overlaps:
             continue
         touched = True
-        # تماس جزئی حفظ می‌شود؛ اگر در هر کندل بعدی کل زون با ویک رد شود، زون حذف می‌شود.
-        fully_crossed = candle["Low"] < lower if direction == "Bullish" else candle["High"] > upper
-        if fully_crossed:
+        # عبور از لبه دور زون با سایه نیز زون را باطل می‌کند.
+        crossed = low < lower if direction == "Bullish" else high > upper
+        if crossed:
             return "Invalidated"
-    return "Touched" if touched else "Fresh"
+        # برخورد معتبر فقط وقتی است که کندل در جهت روند از زون پس زده شود.
+        if direction == "Bullish":
+            rejection = close > upper and close > opn
+        else:
+            rejection = close < lower and close < opn
+        if rejection:
+            rejected = True
+    if rejected:
+        return "Touched"
+    return "Pending" if touched else "Fresh"
 
 
 def find_swings(df, left=3, right=3):
@@ -422,12 +438,25 @@ def detect_structure(df):
     return latest["direction"], {k: v for k, v in latest.items() if k != "idx"}, swing_high, swing_low
 
 
+def detect_recent_structure(df, max_age=30):
+    """Use the latest confirmed BOS/CHoCH while it remains structurally relevant."""
+    if len(df) < 12:
+        return "RANGING", None, None, None
+    events, swing_high, swing_low = _structure_events(df)
+    latest = next((event for event in reversed(events)
+                   if len(df) - 1 - int(event["idx"]) <= max_age), None)
+    if latest is None:
+        return "RANGING", None, swing_high, swing_low
+    return latest["direction"], {k: v for k, v in latest.items() if k != "idx"}, swing_high, swing_low
+
+
 def detect_order_blocks(df, lookback=LOOKBACK_ZONES, max_zones=8):
     """Detect structure-confirmed OBs with a practical displacement threshold.
 
     The prior implementation required a 1.2-ATR candle and searched only three
     preceding candles. This missed valid blocks formed by a multi-candle impulse.
-    OBs remain tied to a confirmed close-break; signal rules are not changed here.
+    OBs remain tied to a confirmed close-break. Only untouched blocks or blocks
+    with a confirmed rejection are retained; pending taps and breached blocks are excluded.
     """
     obs = []
     start = max(6, len(df) - lookback)
@@ -608,7 +637,7 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
     # EMA100 به‌جای EMA200 انتخاب شده چون سقف تاریخچه برخی تایم‌فریم‌های Biquote کمتر از ۲۰۰ کندل است.
     ema100 = work["Close"].ewm(span=100, adjust=False).mean().iloc[-1]
     trend = "BULLISH" if last["EMA50"] > ema100 else "BEARISH"
-    structure, bos, swing_high, swing_low = detect_structure(work)
+    structure, bos, swing_high, swing_low = detect_recent_structure(work, max_age=30)
     obs = detect_order_blocks(work)
     fvgs = detect_fvgs(work)
     eq_levels = liquidity_levels(work, atr)
@@ -630,6 +659,36 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
     expected_sweep = "BULLISH_SWEEP" if direction == "BULLISH" else "BEARISH_SWEEP"
     sweep_aligned = bool(direction and liquidity_sweep and liquidity_sweep["type"] == expected_sweep)
 
+    # ورود فقط روی برگشت تأییدشده از OB/FVG مجاز است؛ صرف وجود زون سیگنال نمی‌دهد.
+    ob_retest_confirmed = False
+    if direction:
+        for ob in aligned_obs:
+            lo, hi = ob["zone"]
+            if direction == "BULLISH":
+                valid_touch = (float(last["Low"]) <= hi and float(last["Low"]) >= lo
+                               and float(last["Close"]) > hi and float(last["Close"]) > float(last["Open"]))
+            else:
+                valid_touch = (float(last["High"]) >= lo and float(last["High"]) <= hi
+                               and float(last["Close"]) < lo and float(last["Close"]) < float(last["Open"]))
+            if valid_touch:
+                ob_retest_confirmed = True
+                break
+
+    fvg_retest_confirmed = False
+    if direction:
+        for zone in aligned_fvgs:
+            lo, hi = zone["zone"]
+            if direction == "BULLISH":
+                valid_touch = (float(last["Low"]) <= hi and float(last["Low"]) >= lo
+                               and float(last["Close"]) > hi and float(last["Close"]) > float(last["Open"]))
+            else:
+                valid_touch = (float(last["High"]) >= lo and float(last["High"]) <= hi
+                               and float(last["Close"]) < lo and float(last["Close"]) < float(last["Open"]))
+            if valid_touch:
+                fvg_retest_confirmed = True
+                break
+
+
     if direction:
         score += 20
         reasons.append("شکست ساختار معتبر در جهت ستاپ (+20)")
@@ -648,6 +707,14 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
         points = 15 if fresh_ob else 9
         score += points
         reasons.append(f"OB هم‌جهت {'دست‌نخورده' if fresh_ob else 'برخوردکرده'} موجود است (+{points})")
+    if ob_retest_confirmed:
+        score += 20
+        reasons.append("برخورد کنترل‌شده به OB و برگشت تأییدشده در جهت روند (+20)")
+    elif aligned_obs:
+        reasons.append("OB معتبر وجود دارد، اما هنوز برگشت تأییدشده روی آن رخ نداده است")
+    if fvg_retest_confirmed:
+        score += 12
+        reasons.append("برخورد و برگشت تأییدشده از FVG (+12)")
     if aligned_fvgs:
         fresh_fvg = any(f["status"] == "Fresh" for f in aligned_fvgs)
         points = 12 if fresh_fvg else 7
@@ -664,30 +731,29 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
     if mtf == direction and direction:
         score += 10
         reasons.append("روند 4H و 1H هم‌جهت ستاپ است (+10)")
-    elif strategy == "PROP" and mtf == "MIXED":
-        score += 4
-        reasons.append("روند 4H و 1H کاملاً همسو نیست؛ امتیاز MTF کاهش یافت (+4)")
     elif mtf in ("BULLISH", "BEARISH") and direction and mtf != direction:
         reasons.append("هشدار: روند تایم‌فریم بالاتر خلاف جهت ستاپ است")
 
     score = min(score, 100)
     signal, entry, sl, tp1, tp2, tp3 = "WAIT", None, None, None, None, None
+    tps = [None] * 10
     has_ob = bool(aligned_obs)
     has_fvg = bool(aligned_fvgs)
 
-    if strategy == "SMC":
-        zone_confirmation = has_ob
+    if strategy in ("SMC", "PROP"):
+        zone_confirmation = ob_retest_confirmed
     elif strategy == "ICT":
-        zone_confirmation = has_fvg and sweep_aligned
-    elif strategy == "PROP":
-        # یکی از دو ناحیه معتبر کافی است؛ Sweep عامل تقویت‌کننده امتیاز است.
-        zone_confirmation = has_ob or has_fvg
+        zone_confirmation = fvg_retest_confirmed and sweep_aligned
     else:  # COMBINED
-        zone_confirmation = has_ob or has_fvg
+        zone_confirmation = ob_retest_confirmed or fvg_retest_confirmed
 
     direction_confirmed = direction is not None and trend == direction
-    momentum_floor = 0.6 if strategy == "PROP" else 0.8
-    momentum_confirmed = body >= momentum_floor * atr
+    momentum_floor = 0.35 if strategy == "PROP" else 0.5
+    candle_range = max(float(last["High"] - last["Low"]), 1e-12)
+    close_location = (float(last["Close"]) - float(last["Low"])) / candle_range
+    candle_rejection = ((direction == "BULLISH" and close_location >= 0.70)
+                        or (direction == "BEARISH" and close_location <= 0.30))
+    momentum_confirmed = body >= momentum_floor * atr and candle_rejection
 
     def distance_to_nearest_zone(zones):
         return min((max(lo - price, 0.0, price - hi) for lo, hi in zones), default=float("inf"))
@@ -699,13 +765,13 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
     elif strategy == "ICT":
         late_entry_ok = fvg_distance <= 2.5 * atr
     elif strategy == "PROP":
-        late_entry_ok = min(ob_distance, fvg_distance) <= 3.0 * atr
+        late_entry_ok = min(ob_distance, fvg_distance) <= 1.0 * atr
     else:
         late_entry_ok = min(ob_distance, fvg_distance) <= 2.5 * atr
 
-    # در PROP، MTF مختلط امتیاز کمتری می‌گیرد اما به‌تنهایی مانع نیست.
-    mtf_acceptable = (mtf == direction) or (strategy == "PROP" and mtf == "MIXED")
-    score_floor = 50 if strategy == "PROP" else 65
+    # ورود فقط وقتی مجاز است که 1H و 4H با جهت معامله همسو باشند.
+    mtf_acceptable = (mtf == direction)
+    score_floor = 65
     mandatory = bool(direction_confirmed and momentum_confirmed and zone_confirmation
                      and mtf_acceptable and late_entry_ok)
 
@@ -714,15 +780,17 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
         risk = float(settings.get("atr_mult", 1.5)) * atr
         if direction == "BULLISH":
             signal, sl = "BUY", entry - risk
-            tp1, tp2, tp3 = entry + 2*risk, entry + 3*risk, entry + 4*risk
+            tps = [entry + risk * multiple for multiple in range(1, 11)]
         else:
             signal, sl = "SELL", entry + risk
-            tp1, tp2, tp3 = entry - 2*risk, entry - 3*risk, entry - 4*risk
-        levels_valid = (all(np.isfinite(v) for v in (entry, sl, tp1, tp2, tp3))
-                        and ((signal == "BUY" and sl < entry < tp1 < tp2 < tp3)
-                             or (signal == "SELL" and sl > entry > tp1 > tp2 > tp3)))
+            tps = [entry - risk * multiple for multiple in range(1, 11)]
+        tp1, tp2, tp3 = tps[0], tps[1], tps[2]
+        levels_valid = (all(np.isfinite(v) for v in (entry, sl, *tps))
+                        and ((signal == "BUY" and sl < entry < tps[0] < tps[1] < tps[-1])
+                             or (signal == "SELL" and sl > entry > tps[0] > tps[1] > tps[-1])))
         if not levels_valid:
             signal, entry, sl, tp1, tp2, tp3 = "WAIT", None, None, None, None, None
+            tps = [None] * 10
             reasons.append("سطوح ورود و مدیریت ریسک معتبر نیستند؛ سیگنال لغو شد")
         else:
             reasons.append("شروط اصلی جهت، روند، مومنتوم و زون برقرار است؛ سیگنال صادر شد")
@@ -732,6 +800,10 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
         if direction and trend != direction:
             reasons.append("روند تایم‌فریم با جهت ساختار هم‌سو نیست")
         if not zone_confirmation:
+            if strategy in ("SMC", "PROP") and aligned_obs:
+                reasons.append("ورود منتفی شد: قیمت هنوز از OB با کندل تأییدی برنگشته است")
+            elif strategy == "ICT" and aligned_fvgs:
+                reasons.append("ورود منتفی شد: برگشت تأییدی از FVG همراه Sweep وجود ندارد")
             if strategy == "ICT":
                 reasons.append("FVG هم‌جهت یا Sweep معتبر وجود ندارد")
             elif strategy == "SMC":
@@ -759,6 +831,7 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
     digits = 2 if "XAU" in symbol else (3 if "JPY" in symbol else 5)
     return {
         "signal": signal, "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
+        **{f"tp{i+1}": tps[i] for i in range(10)},
         "obs": obs, "fvgs": fvgs, "bos": bos, "trend": trend, "mtf": mtf,
         "eq_levels": eq_levels, "liquidity_sweep": liquidity_sweep, "score": score, "reasons": reasons, "digits": digits,
         "symbol": symbol, "tf": interval, "strategy": strategy, "atr": atr,
@@ -997,7 +1070,7 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
                 continue
             pre = precomputed.iloc[i]
             pre_atr = float(pre["ATR"]) if np.isfinite(pre["ATR"]) else 0.0
-            momentum_floor = 0.6 if strategy == "PROP" else 0.8
+            momentum_floor = 0.35 if strategy == "PROP" else 0.5
             if pre_atr <= 0 or abs(float(pre["Close"] - pre["Open"])) < momentum_floor * pre_atr:
                 i += 1
                 continue
@@ -1213,20 +1286,20 @@ def generate_message(sd):
     score10 = min(10.0, max(0.0, float(sd.get("score", 0)) / 10.0))
     signal = sd.get("signal", "WAIT")
     direction = "BUY" if signal == "BUY" else "SELL" if signal == "SELL" else None
-    tps = [sd.get("tp1"), sd.get("tp2"), sd.get("tp3"), sd.get("tp4"), sd.get("tp5"), sd.get("tp6"), sd.get("tp7")]
+    tps = [sd.get(f"tp{i}") for i in range(1, 11)]
     if entry is not None and sl is not None and direction:
         risk = abs(float(entry) - float(sl))
-        multipliers = [2, 3, 4, 5, 6, 7, 8]
-        for idx, mult in enumerate(multipliers):
-            tps[idx] = float(entry) + risk * mult if direction == "BUY" else float(entry) - risk * mult
+        for idx, multiple in enumerate(range(1, 11)):
+            if tps[idx] is None:
+                tps[idx] = float(entry) + risk * multiple if direction == "BUY" else float(entry) - risk * multiple
     else:
-        tps = [None] * 7
+        tps = [None] * 10
     structure = sd.get("bos")
     structure_text = structure.get("type", "بدون شکست معتبر") if isinstance(structure, dict) else "بدون شکست معتبر"
     pd_zone = sd.get("pd_zone", "نامشخص")
     trend = sd.get("trend", "نامشخص")
     mtf = sd.get("mtf", "UNAVAILABLE")
-    mtf_fa = {"BULLISH": "BULLISH", "BEARISH": "BEARISH", "MIXED": "MIXED", "UNAVAILABLE": "نامشخص"}.get(mtf, str(mtf))
+    mtf_fa = {"BULLISH": "BULLISH", "BEARISH": "BEARISH", "MIXED": "MIXED", "CONFLICT": "تضاد روند 4H/1H", "UNAVAILABLE": "نامشخص"}.get(mtf, str(mtf))
     lines = [f"🏛 **تحلیل {sd.get('symbol', '?')} | {sd.get('tf', '?')}**",
              f"⚙️ **استراتژی:** {sd.get('strategy', '?')}",
              "━━━━━━━━━━━━━━━━━━━━━━",
@@ -1235,21 +1308,23 @@ def generate_message(sd):
              f"🧭 روند 4h (MTF): {mtf_fa}",
              f"🔹 ساختار: {structure_text}",
              f"⚖️ ناحیه: {pd_zone}", "",
-             f"🧠 **امتیاز ستاپ:** `{score10:.1f} / 10`",
+             f"🧠 **امتیاز کیفیت ستاپ:** `{float(sd.get('score', 0)):.0f} / 100`  |  `{score10:.1f} / 10`",
              "📋 **دلایل ورود:**"]
     lines.extend([f"  ✅ {reason}" for reason in sd.get("reasons", [])] or ["  • شواهد کافی وجود ندارد"])
     sweep = sd.get("liquidity_sweep")
     if sweep:
         lines.append(f"  ✅ Sweep نقدینگی: {sweep.get('type', 'تأییدشده')}")
     ob_fresh = sum(1 for z in sd.get("obs", []) if z.get("status") == "Fresh")
+    ob_touched = sum(1 for z in sd.get("obs", []) if z.get("status") == "Touched")
     fvg_fresh = sum(1 for z in sd.get("fvgs", []) if z.get("status") == "Fresh")
-    lines.append(f"  • OB تازه: {ob_fresh} | FVG تازه: {fvg_fresh}")
+    lines.append(f"  • OB تازه: {ob_fresh} | OB برخورد و برگشت: {ob_touched} | FVG تازه: {fvg_fresh}")
     lines += ["━━━━━━━━━━━━━━━━━━━━━━", f"🚦 **سیگنال:** {signal}"]
     if entry is not None and sl is not None:
         lines += [f"📍 Entry: `{fmt(entry)}`", f"🛑 SL: `{fmt(sl)}`",
                   f"🎯 TP1: `{fmt(tps[0])}` | TP2: `{fmt(tps[1])}` | TP3: `{fmt(tps[2])}`",
-                  f"🎯 TP4: `{fmt(tps[3])}` | TP5: `{fmt(tps[4])}`",
-                  f"🎯 TP6: `{fmt(tps[5])}` | TP7: `{fmt(tps[6])}`"]
+                  f"🎯 TP4: `{fmt(tps[3])}` | TP5: `{fmt(tps[4])}` | TP6: `{fmt(tps[5])}`",
+                  f"🎯 TP7: `{fmt(tps[6])}` | TP8: `{fmt(tps[7])}` | TP9: `{fmt(tps[8])}`",
+                  f"🎯 TP10: `{fmt(tps[9])}`"]
     # خروجی به‌صورت متن ساده ارسال می‌شود؛ نشانه‌های Markdown نباید به‌صورت خام دیده شوند.
     return "\n".join(lines).replace("**", "").replace("`", "")
 
