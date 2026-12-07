@@ -4,6 +4,7 @@ import math
 import sqlite3
 import asyncio
 import logging
+import re
 import threading
 import time as time_module
 from contextlib import contextmanager
@@ -1540,6 +1541,20 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
 # ============================================================
 # Telegram message / menus
 # ============================================================
+def format_telegram_rtl(text):
+    """Keep every Persian Telegram report line RTL and isolate embedded LTR tokens."""
+    rlm = "\u200f"
+    lri, pdi = "\u2066", "\u2069"
+    token_pattern = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z0-9]+(?:[._:/+-][A-Za-z0-9]+)*%?(?![A-Za-z0-9_])")
+    formatted = []
+    for line in str(text).splitlines():
+        # Isolate Latin identifiers, symbols, and numeric values so they cannot
+        # reverse the direction of the surrounding Persian sentence.
+        line = token_pattern.sub(lambda m: lri + m.group(0) + pdi, line)
+        formatted.append(rlm + line if line else rlm)
+    return "\n".join(formatted)
+
+
 def generate_message(sd):
     """Professional, summary-first Telegram market report; preserves analysis data."""
     digits = int(sd.get("digits", 5))
@@ -1586,9 +1601,13 @@ def generate_message(sd):
     else:
         lines.append("وضعیت ورود: شرایط کامل ورود فراهم نشده است؛ فعلاً معامله‌ای پیشنهاد نمی‌شود.")
 
+    lines += ["━━━━━━━━━━━━━━━━━━━━━━", "🧭 ۲) شرایط کلی بازار",
+              f"در تایم‌فریم انتخابی، روند {trend_fa} و ساختار {structure_text} است.",
+              f"وضعیت چندتایم‌فریمی {mtf_fa} و موقعیت قیمت در ناحیه {pd_zone} قرار دارد."]
+
     dxy = sd.get("dxy")
     if dxy:
-        lines += ["━━━━━━━━━━━━━━━━━━━━━━", "💵 ۲) شاخص دلار DXY"]
+        lines += ["━━━━━━━━━━━━━━━━━━━━━━", "💵 ۳) شاخص دلار DXY"]
         if dxy.get("available"):
             change = float(dxy.get("change_pct", 0.0))
             lines.append(f"جهت: {dxy.get('trend_fa', 'نامشخص')}  |  مقدار: {float(dxy.get('value', 0)):.3f}  |  تغییر: {change:+.2f}%")
@@ -1603,7 +1622,7 @@ def generate_message(sd):
             lines.append("⚠️ داده DXY در دسترس نیست؛ تحلیل اصلی بدون آن ادامه یافته است.")
         lines.append("DXY فقط هشدار زمینه‌ای است و سیگنال را به‌تنهایی تغییر نمی‌دهد.")
 
-    lines += ["━━━━━━━━━━━━━━━━━━━━━━", "🔎 ۳) شواهد و جزئیات تحلیل"]
+    lines += ["━━━━━━━━━━━━━━━━━━━━━━", "🔎 ۴) شواهد و جزئیات تحلیل"]
     lines.append(f"استراتژی: {sd.get('strategy', '?')}  |  زمان کندل: {sd.get('asof', 'نامشخص')}")
     lines.append(f"روند تایم‌فریم: {trend_fa}  |  روند چندتایم‌فریمی: {mtf_fa}")
     lines.append(f"ساختار بازار: {structure_text}  |  Premium/Discount: {pd_zone}")
@@ -1620,20 +1639,31 @@ def generate_message(sd):
     else:
         lines.append("شواهد امتیازدهی: اطلاعاتی ثبت نشده است.")
 
+    # Plain-language reading of the current decision, based only on recorded blockers.
+    if signal == "WAIT":
+        blocker_text = negative[0] if reasons and negative else "هنوز همه شروط ورود هم‌زمان تأیید نشده‌اند."
+        lines += ["", "🧠 جمع‌بندی روان تحلیل:",
+                  f"با وجود برخی نشانه‌های مثبت، فعلاً ورود تأیید نمی‌شود. مانع اصلی: {blocker_text}",
+                  "تا برطرف شدن محدودیت‌های ورود، تصمیم محتاطانه ربات انتظار است."]
+    elif signal in ("BUY", "SELL"):
+        lines += ["", "🧠 جمع‌بندی روان تحلیل:",
+                  f"شرایط فعلی به نفع موقعیت {signal_fa} ارزیابی شده است؛ با این حال، پیش از اقدام باید حد ضرر و ریسک معامله بررسی شود."]
+
     sweep = sd.get("liquidity_sweep")
     if sweep:
         lines.append(f"Sweep نقدینگی: {sweep.get('type', 'تأییدشده')}")
     ob_fresh = sum(1 for z in sd.get("obs", []) if z.get("status") == "Fresh")
     ob_touched = sum(1 for z in sd.get("obs", []) if z.get("status") == "Touched")
     fvg_fresh = sum(1 for z in sd.get("fvgs", []) if z.get("status") == "Fresh")
-    lines.append(f"زون‌ها: OB تازه {ob_fresh}  |  OB برخوردکرده {ob_touched}  |  FVG تازه {fvg_fresh}")
+    lines += ["━━━━━━━━━━━━━━━━━━━━━━", "📦 ۵) وضعیت نواحی معاملاتی",
+                  f"OB تازه: {ob_fresh}  |  OB برخوردکرده: {ob_touched}  |  FVG تازه: {fvg_fresh}"]
 
     if direction and entry is not None and sl is not None:
-        lines += ["━━━━━━━━━━━━━━━━━━━━━━", "🎯 ۴) سطوح کامل مدیریت معامله"]
+        lines += ["━━━━━━━━━━━━━━━━━━━━━━", "🎯 ۶) سطوح کامل مدیریت معامله"]
         for i in range(0, 10, 2):
             lines.append(f"TP{i+1}: {fmt(tps[i])}  |  TP{i+2}: {fmt(tps[i+1])}")
     lines += ["━━━━━━━━━━━━━━━━━━━━━━", "این گزارش احتمالاتی است؛ پیش از هر تصمیم معاملاتی، شرایط بازار و ریسک را بررسی کنید."]
-    return "\n".join(lines)
+    return format_telegram_rtl("\n".join(lines))
 
 
 def split_telegram_text(text, limit=3800):
@@ -1666,7 +1696,7 @@ async def send_backtest_trade_page(message, context, page):
     if not selected:
         await message.reply_text("معامله دیگری در این صفحه وجود ندارد.")
         return
-    await message.reply_text(f"📄 صفحه {page + 1} بک‌تست | معاملات {start + 1} تا {start + len(selected)}")
+    await message.reply_text(format_telegram_rtl(f"📄 صفحه {page + 1} بک‌تست | معاملات {start + 1} تا {start + len(selected)}"))
     for trade_number, trade in enumerate(selected, start=start + 1):
         chart = await asyncio.to_thread(generate_backtest_trade_chart, df, trade, tf)
         if chart is None:
@@ -1687,7 +1717,7 @@ async def send_backtest_trade_page(message, context, page):
                    f"خروج: {trade.get('exit_reason', 'نامشخص')} | استاپ نهایی: {trade.get('active_stop', trade['sl']):.{trade['digits']}f}\n"
                    f"امتیاز: {trade['score']}/100 | روند: {trade['trend']} | MTF: {trade['mtf']}\n"
                    f"دلایل ورود:\n{reasons_text}")
-        await message.reply_photo(photo=chart, caption=caption[:1024])
+        await message.reply_photo(photo=chart, caption=format_telegram_rtl(caption)[:1024])
         chart.close()
 
 
@@ -2059,12 +2089,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     report_chunks = split_telegram_text(report_text)
                     for chunk_index, chunk in enumerate(report_chunks):
                         markup = InlineKeyboardMarkup(buttons) if chunk_index == len(report_chunks) - 1 else None
-                        await update.message.reply_text(chunk, reply_markup=markup)
+                        await update.message.reply_text(format_telegram_rtl(chunk), reply_markup=markup)
                     if bt_trades:
                         await send_backtest_trade_page(update.message, context, 0)
                 else:
                     report_text = report if isinstance(report, str) else str(report)
-                    await update.message.reply_text(report_text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت به بک‌تست", callback_data="menu_backtest")]]))
+                    await update.message.reply_text(format_telegram_rtl(report_text), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت به بک‌تست", callback_data="menu_backtest")]]))
                 return
         except (ValueError, TypeError):
             await update.message.reply_text("لطفاً عدد معتبر و بزرگ‌تر از صفر وارد کنید.")
