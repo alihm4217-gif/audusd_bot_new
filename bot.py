@@ -563,6 +563,8 @@ def get_mtf_context(symbol):
             return "UNAVAILABLE"
     if directions["4h"] == directions["1h"] and directions["4h"] in ("BULLISH", "BEARISH"):
         return directions["4h"]
+    if {directions["4h"], directions["1h"]} == {"BULLISH", "BEARISH"}:
+        return "CONFLICT"
     return "MIXED"
 
 
@@ -586,6 +588,8 @@ def historical_mtf_context(ohlc_4h, ohlc_1h, signal_close_time):
         directions.append("BULLISH" if ema50 > ema100 else "BEARISH" if ema50 < ema100 else "NEUTRAL")
     if directions[0] == directions[1] and directions[0] in ("BULLISH", "BEARISH"):
         return directions[0]
+    if set(directions) == {"BULLISH", "BEARISH"}:
+        return "CONFLICT"
     return "MIXED"
 
 
@@ -615,58 +619,76 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
     midpoint = (dealing_high + dealing_low) / 2
     pd_zone = "DISCOUNT" if price < midpoint else "PREMIUM"
 
-    # امتیاز هم‌خوانی شواهد (۰ تا ۱۰۰)، نه احتمال برد.
+    # امتیاز کیفیت ستاپ (۰ تا ۱۰۰)؛ این عدد احتمال برد نیست.
+    # شواهد مستقل امتیاز می‌گیرند؛ Sweep دیگر قفل اجباری PROP نیست.
     score = 0
     reasons = []
     direction = "BULLISH" if structure == "BULLISH" else "BEARISH" if structure == "BEARISH" else None
-    if trend == direction and direction:
-        score += 15; reasons.append("روند EMA50/EMA100 با جهت شکست ساختار هم‌سو است (+15)")
-    if direction:
-        score += 25; reasons.append("شکست ساختار با بسته‌شدن کندل پشت Swing تأیید شده (+25)")
     body = abs(float(last["Close"] - last["Open"]))
-    if body >= 1.0 * atr:
-        score += 10; reasons.append("کندل تأیید دارای بدنه حداقل یک ATR است (+10)")
     aligned_obs = [o for o in obs if direction and o["type"] == ("Bullish" if direction == "BULLISH" else "Bearish")]
     aligned_fvgs = [f for f in fvgs if direction and f["type"] == ("Bullish" if direction == "BULLISH" else "Bearish")]
+    expected_sweep = "BULLISH_SWEEP" if direction == "BULLISH" else "BEARISH_SWEEP"
+    sweep_aligned = bool(direction and liquidity_sweep and liquidity_sweep["type"] == expected_sweep)
+
+    if direction:
+        score += 20
+        reasons.append("شکست ساختار معتبر در جهت ستاپ (+20)")
+    if direction and trend == direction:
+        score += 15
+        reasons.append("روند EMA50/EMA100 هم‌جهت ساختار است (+15)")
+    if body >= 1.0 * atr:
+        score += 10
+        reasons.append("قدرت کندل تأیید حداقل یک ATR است (+10)")
+    elif body >= (0.6 if strategy == "PROP" else 0.8) * atr:
+        score += 6
+        reasons.append("قدرت کندل تأیید قابل قبول است (+6)")
+
     if aligned_obs:
-        fresh = any(o["status"] == "Fresh" for o in aligned_obs)
-        score += 15 if fresh else 9
-        reasons.append(f"OB هم‌جهت {'دست‌نخورده' if fresh else 'با برخورد جزئی'} موجود است (+{15 if fresh else 9})")
+        fresh_ob = any(o["status"] == "Fresh" for o in aligned_obs)
+        points = 15 if fresh_ob else 9
+        score += points
+        reasons.append(f"OB هم‌جهت {'دست‌نخورده' if fresh_ob else 'برخوردکرده'} موجود است (+{points})")
     if aligned_fvgs:
-        fresh = any(f["status"] == "Fresh" for f in aligned_fvgs)
-        score += 10 if fresh else 6
-        reasons.append(f"FVG هم‌جهت {'دست‌نخورده' if fresh else 'با پرشدگی جزئی'} موجود است (+{10 if fresh else 6})")
+        fresh_fvg = any(f["status"] == "Fresh" for f in aligned_fvgs)
+        points = 12 if fresh_fvg else 7
+        score += points
+        reasons.append(f"FVG هم‌جهت {'دست‌نخورده' if fresh_fvg else 'برخوردکرده'} موجود است (+{points})")
     if eq_levels:
         reasons.append(f"سطح نقدینگی {eq_levels[0]['type']} شناسایی شده")
-    if liquidity_sweep and ((direction == "BULLISH" and liquidity_sweep["type"] == "BULLISH_SWEEP") or (direction == "BEARISH" and liquidity_sweep["type"] == "BEARISH_SWEEP")):
-        score += 8; reasons.append("Sweep نقدینگی با بسته‌شدن قیمت در سمت امن سطح تأیید شد (+8)")
+    if sweep_aligned:
+        score += 12
+        reasons.append("Sweep نقدینگی هم‌جهت تأیید شد (+12)")
     if (direction == "BULLISH" and pd_zone == "DISCOUNT") or (direction == "BEARISH" and pd_zone == "PREMIUM"):
-        score += 7; reasons.append(f"قیمت در ناحیه {pd_zone} متناسب با جهت ستاپ است (+7)")
+        score += 6
+        reasons.append(f"قیمت در ناحیه مناسب {pd_zone} قرار دارد (+6)")
     if mtf == direction and direction:
-        score += 10; reasons.append("روند واقعی تایم‌فریم ۴ ساعته هم‌جهت است (+10)")
+        score += 10
+        reasons.append("روند 4H و 1H هم‌جهت ستاپ است (+10)")
+    elif strategy == "PROP" and mtf == "MIXED":
+        score += 4
+        reasons.append("روند 4H و 1H کاملاً همسو نیست؛ امتیاز MTF کاهش یافت (+4)")
     elif mtf in ("BULLISH", "BEARISH") and direction and mtf != direction:
-        reasons.append("هشدار: روند ۴ ساعته خلاف جهت ستاپ است؛ سیگنال مسدود می‌شود")
+        reasons.append("هشدار: روند تایم‌فریم بالاتر خلاف جهت ستاپ است")
 
-    # امتیازهای عمومی هستند، اما هر موتور شرط اختصاصی خودش را هم دارد.
     score = min(score, 100)
     signal, entry, sl, tp1, tp2, tp3 = "WAIT", None, None, None, None, None
     has_ob = bool(aligned_obs)
     has_fvg = bool(aligned_fvgs)
-    has_liquidity = bool(eq_levels)
+
     if strategy == "SMC":
         zone_confirmation = has_ob
     elif strategy == "ICT":
-        zone_confirmation = has_fvg and bool(liquidity_sweep) and liquidity_sweep["type"] == ("BULLISH_SWEEP" if direction == "BULLISH" else "BEARISH_SWEEP")
+        zone_confirmation = has_fvg and sweep_aligned
     elif strategy == "PROP":
-        zone_confirmation = has_ob and has_fvg and bool(liquidity_sweep) and liquidity_sweep["type"] == ("BULLISH_SWEEP" if direction == "BULLISH" else "BEARISH_SWEEP") and mtf == direction
+        # یکی از دو ناحیه معتبر کافی است؛ Sweep عامل تقویت‌کننده امتیاز است.
+        zone_confirmation = has_ob or has_fvg
     else:  # COMBINED
         zone_confirmation = has_ob or has_fvg
-    # شروط اجباری؛ امتیاز بالا به‌تنهایی سیگنال نمی‌سازد.
-    # همه روش‌ها برای ورود به هم‌جهتی 4H و 1H نیاز دارند.
-    mtf_aligned = mtf == direction
+
     direction_confirmed = direction is not None and trend == direction
-    momentum_confirmed = body >= 0.8 * atr
-    # سیگنال فقط با توافق واقعی 4H و 1H صادر می‌شود؛ MIXED/UNAVAILABLE مسدود است.
+    momentum_floor = 0.6 if strategy == "PROP" else 0.8
+    momentum_confirmed = body >= momentum_floor * atr
+
     def distance_to_nearest_zone(zones):
         return min((max(lo - price, 0.0, price - hi) for lo, hi in zones), default=float("inf"))
 
@@ -677,12 +699,17 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
     elif strategy == "ICT":
         late_entry_ok = fvg_distance <= 2.5 * atr
     elif strategy == "PROP":
-        late_entry_ok = max(ob_distance, fvg_distance) <= 2.5 * atr
+        late_entry_ok = min(ob_distance, fvg_distance) <= 3.0 * atr
     else:
         late_entry_ok = min(ob_distance, fvg_distance) <= 2.5 * atr
+
+    # در PROP، MTF مختلط امتیاز کمتری می‌گیرد اما به‌تنهایی مانع نیست.
+    mtf_acceptable = (mtf == direction) or (strategy == "PROP" and mtf == "MIXED")
+    score_floor = 50 if strategy == "PROP" else 65
     mandatory = bool(direction_confirmed and momentum_confirmed and zone_confirmation
-                     and mtf_aligned and late_entry_ok)
-    if mandatory and score >= 65:
+                     and mtf_acceptable and late_entry_ok)
+
+    if mandatory and score >= score_floor:
         entry = price
         risk = float(settings.get("atr_mult", 1.5)) * atr
         if direction == "BULLISH":
@@ -698,19 +725,36 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
             signal, entry, sl, tp1, tp2, tp3 = "WAIT", None, None, None, None, None
             reasons.append("سطوح ورود و مدیریت ریسک معتبر نیستند؛ سیگنال لغو شد")
         else:
-            reasons.append("تمام شروط اجباری جهت، ساختار، مومنتوم و زون برقرار است؛ سیگنال صادر شد")
+            reasons.append("شروط اصلی جهت، روند، مومنتوم و زون برقرار است؛ سیگنال صادر شد")
     else:
-        if not direction: reasons.append("شکست ساختار معتبر وجود ندارد؛ ورود مسدود است")
-        if direction and trend != direction: reasons.append("روند تایم‌فریم با جهت ساختار هم‌سو نیست")
+        if not direction:
+            reasons.append("شکست ساختار معتبر وجود ندارد؛ ورود مسدود است")
+        if direction and trend != direction:
+            reasons.append("روند تایم‌فریم با جهت ساختار هم‌سو نیست")
         if not zone_confirmation:
-            if strategy == "ICT": reasons.append("برای ICT، FVG هم‌جهت و Sweep نقدینگی معتبر هم‌زمان وجود ندارد")
-            elif strategy == "SMC": reasons.append("برای SMC، OB هم‌جهت معتبر وجود ندارد")
-            elif strategy == "PROP": reasons.append("برای PROP، OB و FVG و Sweep و هم‌جهتی 4H هم‌زمان تأیید نشده‌اند")
-            else: reasons.append("OB یا FVG معتبر هم‌جهت برای تأیید ورود وجود ندارد")
-        if body < 0.8 * atr: reasons.append("قدرت کندل تأیید برای ورود کافی نیست")
-        if not mtf_aligned: reasons.append("هم‌جهتی هم‌زمان 4H و 1H تأیید نشد یا داده آن‌ها در دسترس نیست")
-        if not late_entry_ok: reasons.append("قیمت بیش از ۲.۵ ATR از نزدیک‌ترین زون هم‌جهت فاصله گرفته؛ ورود دیرهنگام مسدود شد")
-        if score < 65: reasons.append("امتیاز هم‌خوانی به حداقل ۶۵ نرسیده است")
+            if strategy == "ICT":
+                reasons.append("FVG هم‌جهت یا Sweep معتبر وجود ندارد")
+            elif strategy == "SMC":
+                reasons.append("OB هم‌جهت معتبر وجود ندارد")
+            elif strategy == "PROP":
+                reasons.append("نه OB و نه FVG هم‌جهت معتبر پیدا نشد")
+            else:
+                reasons.append("OB یا FVG معتبر هم‌جهت برای تأیید ورود وجود ندارد")
+        if not momentum_confirmed:
+            reasons.append(f"قدرت کندل برای ورود کافی نیست (حداقل {momentum_floor:.1f} ATR)")
+        if not mtf_acceptable:
+            if mtf == "UNAVAILABLE":
+                reasons.append("داده 4H/1H در دسترس نیست؛ وضعیت MTF قابل ارزیابی نیست")
+            elif mtf == "MIXED":
+                reasons.append("جهت روند 4H و 1H کاملاً مشخص یا همسو نیست")
+            elif mtf == "CONFLICT":
+                reasons.append("روند 4H و 1H خلاف یکدیگر است؛ ورود مسدود شد")
+            else:
+                reasons.append("روند تایم‌فریم بالاتر خلاف جهت ستاپ است")
+        if not late_entry_ok:
+            reasons.append("قیمت از نزدیک‌ترین زون هم‌جهت بیش از حد فاصله گرفته؛ ورود دیرهنگام مسدود شد")
+        if score < score_floor:
+            reasons.append(f"امتیاز کیفیت ستاپ به حداقل {score_floor} نرسیده است")
 
     digits = 2 if "XAU" in symbol else (3 if "JPY" in symbol else 5)
     return {
@@ -822,6 +866,56 @@ def timeframe_delta(tf):
     }[tf]
 
 
+def generate_backtest_trade_chart(df, trade, tf):
+    """Render a compact, trade-specific chart with entry, SL, TP and exit markers."""
+    fig = None
+    try:
+        entry_idx = int(trade["entry_idx"])
+        exit_idx = int(trade["exit_idx"])
+        left = max(0, entry_idx - 55)
+        right = min(len(df), max(exit_idx + 8, entry_idx + 12))
+        plot_data = df.iloc[left:right].copy()
+        if len(plot_data) < 5:
+            return None
+        mc = mpf.make_marketcolors(up="#2563eb", down="#9ca3af", edge="inherit", wick="inherit")
+        style = mpf.make_mpf_style(marketcolors=mc, gridstyle="-", y_on_right=True,
+            facecolor="white", edgecolor="white", figcolor="white", gridcolor="#eeeeee",
+            rc={"axes.labelcolor": "black", "xtick.color": "black", "ytick.color": "black", "font.size": 8})
+        fig, axes = mpf.plot(plot_data, type="candle", style=style, volume=False, returnfig=True,
+            figsize=(12, 7), xrotation=0, tight_layout=True)
+        ax = axes[0]
+        ax.yaxis.tick_right()
+        ax.tick_params(axis="y", labelsize=7)
+        local_entry = entry_idx - left
+        local_exit = exit_idx - left
+        right_x = len(plot_data) - 1
+        levels = ((trade["entry"], "ENTRY", "#2563eb"),
+                  (trade["sl"], "STOP LOSS", "#dc2626"),
+                  (trade["tp"], "TAKE PROFIT", "#16a34a"))
+        for price, label, color in levels:
+            ax.axhline(price, color=color, linewidth=1.0, linestyle="--", alpha=0.9)
+            ax.text(right_x, price, f" {label} {price:.{trade['digits']}f} ", fontsize=7,
+                    color="white", ha="right", va="bottom",
+                    bbox={"facecolor": color, "edgecolor": "none", "alpha": 0.9})
+        ax.scatter([local_entry], [trade["entry"]], marker="^" if trade["direction"] == "BUY" else "v",
+                   s=65, color="#2563eb", zorder=6)
+        exit_price = float(trade.get("exit_price", df["Close"].iloc[exit_idx]))
+        ax.scatter([local_exit], [exit_price], marker="o", s=45,
+                   color="#16a34a" if trade["outcome"] == "WIN" else ("#dc2626" if trade["outcome"] in ("LOSS", "AMBIGUOUS_SL_FIRST") else "#d97706"), zorder=6)
+        result_fa = "برد" if trade["outcome"] == "WIN" else ("باخت" if trade["outcome"] in ("LOSS", "AMBIGUOUS_SL_FIRST") else "بدون نتیجه")
+        ax.set_title(f"{trade['symbol']} | {tf} | {trade['direction']} | {result_fa}", fontsize=11)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=145, bbox_inches="tight", facecolor="white")
+        buf.seek(0)
+        return buf
+    except Exception:
+        log.exception("Backtest trade chart generation failed")
+        return None
+    finally:
+        if fig is not None:
+            plt.close(fig)
+
+
 def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0, risk_pct=1.0):
     try:
         initial_balance = float(initial_balance)
@@ -885,9 +979,15 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
             "BUY": {"wins": 0, "losses": 0, "r": 0.0},
             "SELL": {"wins": 0, "losses": 0, "r": 0.0},
         }
-        # فیلتر مومنتوم ضروری را یک‌بار محاسبه می‌کنیم؛ کندلی که بدنه‌اش زیر 0.8 ATR باشد
-        # طبق قواعد موتور در هر صورت نمی‌تواند سیگنال بسازد، پس تحلیل سنگین برای آن لازم نیست.
+        # فیلتر مومنتوم با آستانه هر استراتژی هماهنگ است؛ PROP از 0.6 ATR استفاده می‌کند.
         precomputed = add_indicators(df)
+        candidate_bars = 0
+        skipped_mtf_unavailable = 0
+        skipped_mtf_mixed = 0
+        skipped_mtf_conflict = 0
+        allowed_mtf_mixed = 0
+        rejected_wait = 0
+        score_samples = []
         # هر سیگنال با پنجره آینده حداکثر 20 کندل ارزیابی می‌شود.
         i = max(220, test_start_idx)
         last_exit = -1
@@ -897,22 +997,37 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
                 continue
             pre = precomputed.iloc[i]
             pre_atr = float(pre["ATR"]) if np.isfinite(pre["ATR"]) else 0.0
-            if pre_atr <= 0 or abs(float(pre["Close"] - pre["Open"])) < 0.8 * pre_atr:
+            momentum_floor = 0.6 if strategy == "PROP" else 0.8
+            if pre_atr <= 0 or abs(float(pre["Close"] - pre["Open"])) < momentum_floor * pre_atr:
                 i += 1
                 continue
+            candidate_bars += 1
             # پنجره علّی 400 کندلی برای warm-up EMA100 و تشخیص ساختار؛ داده آینده وارد نمی‌شود.
             hist = df.iloc[max(0, i - 400):i+1]
             try:
                 signal_close_time = hist.index[-1] + timeframe_delta(tf)
                 mtf_at_signal = historical_mtf_context(mtf_4h, mtf_1h, signal_close_time)
-                if mtf_at_signal in ("UNAVAILABLE", "MIXED"):
+                if mtf_at_signal == "UNAVAILABLE":
+                    skipped_mtf_unavailable += 1
                     i += 1
                     continue
+                if mtf_at_signal == "CONFLICT":
+                    skipped_mtf_conflict += 1
+                    i += 1
+                    continue
+                if mtf_at_signal == "MIXED" and strategy != "PROP":
+                    skipped_mtf_mixed += 1
+                    i += 1
+                    continue
+                if mtf_at_signal == "MIXED" and strategy == "PROP":
+                    allowed_mtf_mixed += 1
                 sd = analyze_dataframe(hist, symbol, tf, strategy, settings, mtf=mtf_at_signal, drop_last=False)
             except Exception:
                 i += 1
                 continue
+            score_samples.append(float(sd.get("score", 0)))
             if sd["signal"] not in ("BUY", "SELL"):
+                rejected_wait += 1
                 i += 1
                 continue
             # ورود در Open کندل بعدی؛ از استفاده خوش‌بینانه از Close سیگنال جلوگیری می‌شود.
@@ -946,8 +1061,23 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
                     outcome, exit_idx = "WIN", j
                     break
             direction = sd["signal"]
-            trades.append((sd["asof"], outcome, sd["score"], direction))
-            last_exit = exit_idx if exit_idx is not None else min(i+20, len(df)-1)
+            actual_exit_idx = exit_idx if exit_idx is not None else min(i+20, len(df)-1)
+            digits = int(sd.get("digits", 5))
+            trade_reasons = list(sd.get("reasons", []))
+            if sd.get("bos"):
+                trade_reasons.insert(0, f"ساختار بازار: {sd['bos'].get('type', 'BOS/CHoCH')}")
+            if sd.get("liquidity_sweep"):
+                trade_reasons.append(f"Sweep نقدینگی: {sd['liquidity_sweep'].get('type', 'تأییدشده')}")
+            trades.append({
+                "stamp": sd["asof"], "outcome": outcome, "score": sd["score"],
+                "direction": direction, "entry": entry, "sl": sl, "tp": tp,
+                "entry_idx": i + 1, "exit_idx": actual_exit_idx,
+                "exit_price": (tp if outcome == "WIN" else sl if outcome in ("LOSS", "AMBIGUOUS_SL_FIRST") else float(df["Close"].iloc[actual_exit_idx])),
+                "reasons": trade_reasons, "symbol": symbol, "digits": digits,
+                "trend": sd.get("trend", "نامشخص"), "mtf": sd.get("mtf", "نامشخص"),
+                "pd_zone": sd.get("pd_zone", "نامشخص"),
+            })
+            last_exit = actual_exit_idx
             i = last_exit + 1
         # PROP: ریسک ثابت 0.5٪، توقف روزانه در زیان 3٪ و توقف کلی در افت 6٪.
         if strategy == "PROP":
@@ -963,21 +1093,25 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
         current_day = None
         day_start_equity = equity
         executed_trades = []
+        prop_skipped_trades = 0
         for trade in trades:
-            stamp, outcome, score, direction = trade
+            stamp, outcome, score, direction = trade["stamp"], trade["outcome"], trade["score"], trade["direction"]
             trade_day = pd.to_datetime(stamp, utc=True, errors="coerce")
             trade_day = trade_day.date() if not pd.isna(trade_day) else None
             if strategy == "PROP":
                 if equity <= peak_equity * (1.0 - PROP_MAX_DRAWDOWN_PCT / 100.0):
                     prop_halted = True
+                    prop_skipped_trades += max(0, len(trades) - len(executed_trades))
                     break
                 if trade_day != current_day:
                     current_day = trade_day
                     day_start_equity = equity
                 if trade_day in daily_halted:
+                    prop_skipped_trades += 1
                     continue
                 if day_start_equity > 0 and equity <= day_start_equity * (1.0 - PROP_DAILY_LOSS_LIMIT_PCT / 100.0):
                     daily_halted.add(trade_day)
+                    prop_skipped_trades += 1
                     continue
             executed_trades.append(trade)
             if outcome == "WIN":
@@ -1002,17 +1136,34 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
             dd_pct = (dd_cash / peak_equity * 100.0) if peak_equity > 0 else 0.0
             max_dd_cash = max(max_dd_cash, dd_cash)
             max_dd_pct = max(max_dd_pct, dd_pct)
+            if strategy == "PROP":
+                if trade_day is not None and day_start_equity > 0 and equity <= day_start_equity * (1.0 - PROP_DAILY_LOSS_LIMIT_PCT / 100.0):
+                    daily_halted.add(trade_day)
+                if equity <= peak_equity * (1.0 - PROP_MAX_DRAWDOWN_PCT / 100.0):
+                    prop_halted = True
+                    prop_skipped_trades += max(0, len(trades) - len(executed_trades))
+                    break
         closed = wins + losses
         win_rate = wins / closed * 100 if closed else 0.0
         risk_guard_note = ""
         if strategy == "PROP":
-            risk_guard_note = (f"\n\n🛡️ قوانین PROP اعمال شد: ریسک {PROP_RISK_PCT:g}٪، توقف روزانه در افت {PROP_DAILY_LOSS_LIMIT_PCT:g}٪ و توقف کل در افت {PROP_MAX_DRAWDOWN_PCT:g}٪."
-                               + (" حد افت کل فعال شد و معاملات بعدی متوقف شدند." if prop_halted else ""))
+            average_score = (sum(score_samples) / len(score_samples)) if score_samples else 0.0
+            risk_guard_note = (
+                f"\n\n🛡️ قوانین PROP اعمال شد: ریسک {PROP_RISK_PCT:g}٪، توقف روزانه در افت {PROP_DAILY_LOSS_LIMIT_PCT:g}٪ و توقف کل در افت {PROP_MAX_DRAWDOWN_PCT:g}٪."
+                + (" حد افت کل فعال شد و معاملات بعدی متوقف شدند." if prop_halted else "")
+                + f"\nمعاملات کنارگذاشته‌شده به‌علت محدودیت PROP: {prop_skipped_trades}"
+                + f"\nکندل‌های دارای مومنتوم کافی: {candidate_bars}"
+                + f"\nمیانگین امتیاز کندل‌های ارزیابی‌شده: {average_score:.1f}/100"
+                + f"\nرد به‌علت نبود تاریخچه MTF: {skipped_mtf_unavailable}"
+                + f"\nرد به‌علت تضاد واقعی 4H و 1H: {skipped_mtf_conflict}"
+                + f"\nوضعیت MTF مختلط پذیرفته‌شده در PROP: {allowed_mtf_mixed}"
+                + f"\nکندل‌های ارزیابی‌شده بدون سیگنال: {rejected_wait}"
+            )
         def side_line(label, stats):
             n = stats["wins"] + stats["losses"]
             wr = stats["wins"] / n * 100.0 if n else 0.0
             return f"{label}: {n} معامله | برد {stats['wins']} | باخت {stats['losses']} | Win Rate {wr:.1f}% | {stats['r']:+.1f}R"
-        return (f"🧪 گزارش بک‌تست {symbol} | {tf} | {months} ماه\n\n"
+        report = (f"🧪 گزارش بک‌تست {symbol} | {tf} | {months} ماه\n\n"
                 f"کندل‌های بررسی‌شده: {len(df)}\nمعاملات اجراشده: {len(executed_trades)} از {len(trades)} سیگنال\n"
                 f"معاملات بسته‌شده: {closed}\n✅ برد: {wins}\n❌ باخت: {losses}\n"
                 f"⚠️ برخورد هم‌زمان SL/TP (با فرض SL): {ambiguous}\n⏳ بدون نتیجه در افق ۲۰ کندل: {unresolved}\n"
@@ -1025,6 +1176,27 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
                 f"حداکثر افت سرمایه: ${max_dd_cash:,.2f} ({max_dd_pct:.2f}%)\n\n"
                 "⚠️ محاسبه سرمایه بر پایه ریسک درصدی از موجودی جاری، برد +2R و باخت -1R است. اسپرد، کمیسیون، سوآپ، لغزش قیمت و تفاوت ارزش پیپ نمادها لحاظ نشده‌اند؛ نتیجه تخمینی است و تضمین عملکرد واقعی نیست."
                 + risk_guard_note)
+        # حداکثر ۱۰ معامله آخر برای جلوگیری از ارسال انبوه عکس در تلگرام.
+        chart_payloads = []
+        chartable = [t for t in executed_trades if t.get("exit_idx") is not None]
+        for trade in chartable[-10:]:
+            chart = generate_backtest_trade_chart(df, trade, tf)
+            if chart is None:
+                continue
+            result_fa = "برد" if trade["outcome"] == "WIN" else ("باخت" if trade["outcome"] in ("LOSS", "AMBIGUOUS_SL_FIRST") else "بدون نتیجه")
+            reasons_text = "\n".join(f"• {r}" for r in trade["reasons"][:5]) or "• دلیل ثبت‌شده‌ای موجود نیست"
+            caption = (f"📊 بررسی معامله بک‌تست | {trade['symbol']} | {tf}\n"
+                       f"جهت: {trade['direction']} | نتیجه: {result_fa}\n"
+                       f"ورود: {trade['entry']:.{trade['digits']}f}\n"
+                       f"حد سود (TP): {trade['tp']:.{trade['digits']}f}\n"
+                       f"حد ضرر (SL): {trade['sl']:.{trade['digits']}f}\n"
+                       f"امتیاز ستاپ: {trade['score']}/100\n"
+                       f"روند: {trade['trend']} | MTF: {trade['mtf']} | ناحیه: {trade['pd_zone']}\n\n"
+                       f"دلایل ورود:\n{reasons_text}")
+            chart_payloads.append((chart, caption))
+        if chartable:
+            report += f"\n\n🖼️ نمودار معاملات: عکس {min(len(chartable), 10)} معامله آخر پس از گزارش ارسال می‌شود."
+        return report, chart_payloads
     except Exception as exc:
         log.exception("Backtest failed")
         return f"❌ خطا در بک‌تست: {exc}"
@@ -1416,7 +1588,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     run_backtest, params["symbol"], params["tf"], params["months"],
                     params.get("strategy", "COMBINED"), update.effective_user.id, balance, value
                 )
-                await update.message.reply_text(report, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت به بک‌تست", callback_data="menu_backtest")]]))
+                if isinstance(report, tuple):
+                    report_text, trade_charts = report
+                else:
+                    report_text, trade_charts = report, []
+                await update.message.reply_text(report_text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت به بک‌تست", callback_data="menu_backtest")]]))
+                for chart_buffer, caption in trade_charts:
+                    chart_buffer.seek(0)
+                    await update.message.reply_photo(photo=chart_buffer, caption=caption[:1024])
+                    chart_buffer.close()
                 return
         except (ValueError, TypeError):
             await update.message.reply_text("لطفاً عدد معتبر و بزرگ‌تر از صفر وارد کنید.")
