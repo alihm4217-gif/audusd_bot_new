@@ -435,7 +435,7 @@ def detect_structure(df):
     latest = events[-1] if events and events[-1]["idx"] == len(df) - 1 else None
     if latest is None:
         return "RANGING", None, swing_high, swing_low
-    return latest["direction"], {k: v for k, v in latest.items() if k != "idx"}, swing_high, swing_low
+    return latest["direction"], dict(latest), swing_high, swing_low
 
 
 def detect_recent_structure(df, max_age=30):
@@ -447,7 +447,7 @@ def detect_recent_structure(df, max_age=30):
                    if len(df) - 1 - int(event["idx"]) <= max_age), None)
     if latest is None:
         return "RANGING", None, swing_high, swing_low
-    return latest["direction"], {k: v for k, v in latest.items() if k != "idx"}, swing_high, swing_low
+    return latest["direction"], dict(latest), swing_high, swing_low
 
 
 def detect_order_blocks(df, lookback=LOOKBACK_ZONES, max_zones=12):
@@ -771,7 +771,7 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
         late_entry_ok = min(ob_distance, fvg_distance) <= 2.5 * atr
 
     # ورود فقط وقتی مجاز است که 1H و 4H با جهت معامله همسو باشند.
-    mtf_acceptable = (mtf == direction)
+    mtf_acceptable = (mtf == direction) or (strategy == "PROP" and mtf == "MIXED")
     score_floor = 65
     mandatory = bool(direction_confirmed and momentum_confirmed and zone_confirmation
                      and mtf_acceptable and late_entry_ok)
@@ -947,7 +947,7 @@ def timeframe_delta(tf):
 
 
 def generate_backtest_trade_chart(df, trade, tf):
-    """Render a compact, trade-specific chart with entry, SL, TP and exit markers."""
+    """Render a compact trade chart; every horizontal annotation starts at its event candle."""
     fig = None
     try:
         entry_idx = int(trade["entry_idx"])
@@ -969,28 +969,48 @@ def generate_backtest_trade_chart(df, trade, tf):
         local_entry = entry_idx - left
         local_exit = exit_idx - left
         right_x = len(plot_data) - 1
-        levels = [(trade["entry"], "ENTRY", "#2563eb", 1.0),
-                  (trade["sl"], "SL اولیه", "#dc2626", 1.0)]
-        active_stop = float(trade.get("active_stop", trade["sl"]))
-        if abs(active_stop - float(trade["sl"])) > 1e-12:
-            levels.append((active_stop, "SL متحرک", "#d97706", 0.95))
-        max_reached = int(trade.get("max_tp_reached", 0))
-        visible_targets = {1, 2, 3, max_reached}
+
+        def segment(price, label, color, x0, x1=right_x, alpha=0.9, linestyle="--", width=1.0):
+            x0 = max(0, min(int(x0), right_x))
+            x1 = max(x0, min(int(x1), right_x))
+            ax.plot([x0, x1], [price, price], color=color, linewidth=width,
+                    linestyle=linestyle, alpha=alpha, zorder=3)
+            ax.text(x1, price, f" {label} {price:.{trade['digits']}f} ", fontsize=5.5,
+                    color="white", ha="right", va="bottom",
+                    bbox={"facecolor": color, "edgecolor": "none", "alpha": 0.88}, zorder=5)
+
+        segment(float(trade["entry"]), "ENTRY", "#2563eb", local_entry, width=1.2)
+        segment(float(trade["sl"]), "SL", "#dc2626", local_entry, width=1.1)
+
+        # Show TP levels only from entry until their touch/exit area, not across the whole chart.
+        target_touch_indices = trade.get("target_touch_indices", {})
+        visible_targets = set(trade.get("targets_hit", [])) | {int(trade.get("max_tp_reached", 0))}
         for target_no, target_price in enumerate(trade.get("tps", []), start=1):
             if target_no in visible_targets:
-                levels.append((target_price, f"TP{target_no}", "#16a34a", 0.48))
-        for price, label, color, alpha in levels:
-            ax.axhline(price, color=color, linewidth=0.9 if label.startswith("TP") else 1.1,
-                       linestyle=":" if label.startswith("TP") else "--", alpha=alpha)
-            ax.text(right_x, price, f" {label} {price:.{trade['digits']}f} ", fontsize=5.5,
-                    color="white", ha="right", va="bottom",
-                    bbox={"facecolor": color, "edgecolor": "none", "alpha": max(alpha, 0.75)})
+                touch_idx = target_touch_indices.get(target_no, exit_idx)
+                segment(float(target_price), f"TP{target_no}", "#16a34a", local_entry,
+                        max(local_entry, int(touch_idx) - left), alpha=0.65,
+                        linestyle=":", width=0.85)
+
+        # Break-even is drawn from the candle where TP2 was actually reached.
+        be_idx = trade.get("break_even_idx")
+        if be_idx is not None and int(trade.get("max_tp_reached", 0)) >= 2:
+            segment(float(trade["entry"]), "BE", "#d97706", int(be_idx) - left,
+                    max(int(be_idx) - left, local_exit), width=1.0)
+
+        # Structure and liquidity lines begin at their own source event/pivot.
+        for ann in trade.get("chart_annotations", []):
+            x0 = int(ann.get("idx", entry_idx)) - left
+            if x0 <= right_x:
+                segment(float(ann["level"]), ann["label"], ann["color"], x0,
+                        max(x0, local_exit), alpha=0.82, linestyle=ann.get("linestyle", "-"), width=0.9)
+
         ax.scatter([local_entry], [trade["entry"]], marker="^" if trade["direction"] == "BUY" else "v",
                    s=65, color="#2563eb", zorder=6)
         exit_price = float(trade.get("exit_price", df["Close"].iloc[exit_idx]))
         ax.scatter([local_exit], [exit_price], marker="o", s=45,
-                   color="#16a34a" if trade["outcome"] == "WIN" else ("#dc2626" if trade["outcome"] in ("LOSS", "AMBIGUOUS_SL_FIRST") else "#d97706"), zorder=6)
-        result_fa = "برد" if trade["outcome"] == "WIN" else ("باخت" if trade["outcome"] in ("LOSS", "AMBIGUOUS_SL_FIRST") else "بدون نتیجه")
+                   color="#16a34a" if trade["outcome"] == "WIN" else ("#dc2626" if trade["outcome"] == "LOSS" else "#d97706"), zorder=6)
+        result_fa = "برد" if trade["outcome"] == "WIN" else ("باخت" if trade["outcome"] == "LOSS" else "بدون نتیجه")
         ax.set_title(f"{trade['symbol']} | {tf} | {trade['direction']} | {result_fa}", fontsize=11)
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=145, bbox_inches="tight", facecolor="white")
@@ -1005,18 +1025,10 @@ def generate_backtest_trade_chart(df, trade, tf):
 
 
 def simulate_multitarget_trade(df, start_idx, direction, entry, sl, targets, horizon=20):
-    """Simulate partial TP exits with a break-even stop at TP2 and a TP-trailing stop thereafter.
+    """Close 10% at each TP; move stop to breakeven at TP2 and keep it there.
 
-    10% of the original position is closed at each target. Once TP2 is reached,
-    the stop for the remaining position moves to entry. From TP3 onward, it trails
-    the most recently reached target, so a pullback to TP3 after reaching TP3
-    closes the remaining position at TP3 (and likewise for later targets).
-
-    A stop already active at the start of a candle is checked before targets.
-    Stop changes caused by targets on a candle become active on the next candle,
-    avoiding assumptions about intrabar price order. If stop and a new target are
-    both touched in the same candle, the previously active stop is conservatively
-    assumed to have filled first.
+    After TP2, the remaining position exits on a confirmed opposite BOS/CHoCH.
+    If no reversal is confirmed, the fixed breakeven stop or the time limit applies.
     """
     risk = abs(float(entry) - float(sl))
     if risk <= 0:
@@ -1027,8 +1039,10 @@ def simulate_multitarget_trade(df, start_idx, direction, entry, sl, targets, hor
     remaining = 1.0
     realized_r = 0.0
     hit_targets = []
+    target_touch_indices = {}
     stop_moves = []
     active_stop = float(sl)
+    break_even_idx = None
     exit_idx = min(start_idx + horizon - 1, len(df) - 1)
     exit_price = float(df["Close"].iloc[exit_idx])
     exit_reason = "TIME_LIMIT"
@@ -1040,58 +1054,61 @@ def simulate_multitarget_trade(df, start_idx, direction, entry, sl, targets, hor
         candle_high = float(candle["High"])
         candle_low = float(candle["Low"])
 
-        # Stop that was active before this candle. A gap through the stop is
-        # filled at the worse opening price; otherwise at the stop level.
+        # A stop active before this candle is checked first; gaps receive a conservative fill.
         if direction == "BUY":
             stop_hit = candle_low <= active_stop
             stop_fill = min(active_stop, candle_open) if stop_hit else active_stop
         else:
             stop_hit = candle_high >= active_stop
             stop_fill = max(active_stop, candle_open) if stop_hit else active_stop
-
         if stop_hit:
-            realized_r += remaining * direction_sign * (stop_fill - float(entry)) / risk
+            realized_r += remaining * direction_sign * (float(stop_fill) - float(entry)) / risk
             remaining = 0.0
             exit_idx, exit_price = j, float(stop_fill)
-            if len(hit_targets) >= 2 and active_stop == float(entry):
-                exit_reason = "BREAK_EVEN_AFTER_TP2"
-            elif len(hit_targets) >= 3:
-                exit_reason = f"TRAILING_TP{max(hit_targets)}"
-            else:
-                exit_reason = "SL"
+            exit_reason = "BREAK_EVEN_AFTER_TP2" if break_even_idx is not None else "SL"
             break
 
-        # Targets are processed in ascending order. Any new trailing stop
-        # becomes active only from the next candle.
+        # Record all target touches on this candle. Ten percent of original size per target.
         if direction == "BUY":
             touched = [k for k, target in enumerate(targets, 1)
                        if k not in hit_targets and candle_high >= float(target)]
         else:
             touched = [k for k, target in enumerate(targets, 1)
                        if k not in hit_targets and candle_low <= float(target)]
-
         for target_no in touched:
             fraction = min(0.10, remaining)
             target_price = float(targets[target_no - 1])
             realized_r += fraction * target_no
             remaining -= fraction
             hit_targets.append(target_no)
-
-            if target_no == 2:
+            target_touch_indices[target_no] = j
+            if target_no == 2 and break_even_idx is None:
                 active_stop = float(entry)
+                break_even_idx = j
                 stop_moves.append({"after_tp": 2, "stop": active_stop, "type": "BREAK_EVEN"})
-            elif target_no >= 3:
-                active_stop = target_price
-                stop_moves.append({"after_tp": target_no, "stop": active_stop, "type": "TRAILING_TP"})
-
             if remaining <= 1e-9:
                 remaining = 0.0
-                exit_idx = j
-                exit_price = target_price
+                exit_idx, exit_price = j, target_price
                 exit_reason = f"TP{target_no}"
                 break
         if remaining <= 1e-9:
             break
+
+        # After TP2, a confirmed opposite-direction BOS/CHoCH closes the entire remainder.
+        if break_even_idx is not None and j >= break_even_idx + 1 and j >= 12:
+            try:
+                events, _, _ = _structure_events(df.iloc[:j + 1])
+                latest_event = events[-1] if events and int(events[-1]["idx"]) == j else None
+            except Exception:
+                latest_event = None
+            reversal_direction = "BEARISH" if direction == "BUY" else "BULLISH"
+            if latest_event and latest_event.get("direction") == reversal_direction:
+                close_fill = float(candle["Close"])
+                realized_r += remaining * direction_sign * (close_fill - float(entry)) / risk
+                remaining = 0.0
+                exit_idx, exit_price = j, close_fill
+                exit_reason = f"REVERSAL_{latest_event.get('type', 'BOS_CHOCH')}"
+                break
 
     if remaining > 1e-9:
         final_close = float(df["Close"].iloc[exit_idx])
@@ -1107,8 +1124,10 @@ def simulate_multitarget_trade(df, start_idx, direction, entry, sl, targets, hor
     return {
         "outcome": outcome, "exit_idx": exit_idx, "exit_price": exit_price,
         "r_multiple": float(realized_r), "targets_hit": hit_targets,
+        "target_touch_indices": target_touch_indices,
         "max_tp_reached": max(hit_targets, default=0), "exit_reason": exit_reason,
         "active_stop": float(active_stop), "stop_moves": stop_moves,
+        "break_even_idx": break_even_idx,
         "remaining_fraction": float(remaining),
     }
 
@@ -1261,17 +1280,33 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
                 trade_reasons.insert(0, f"ساختار بازار: {sd['bos'].get('type', 'BOS/CHoCH')}")
             if sd.get("liquidity_sweep"):
                 trade_reasons.append(f"Sweep نقدینگی: {sd['liquidity_sweep'].get('type', 'تأییدشده')}")
+            chart_annotations = []
+            hist_global_start = i - len(hist) + 1
+            if sd.get("bos"):
+                b = sd["bos"]
+                chart_annotations.append({"idx": hist_global_start + int(b.get("idx", len(hist)-1)),
+                    "level": float(b["level"]), "label": b.get("type", "BOS/CHoCH"),
+                    "color": b.get("color", "#9333ea"), "linestyle": ":"})
+            for eq in sd.get("eq_levels", []):
+                chart_annotations.append({"idx": hist_global_start + max(0, len(hist) - 90) + int(eq.get("start_idx", 0)),
+                    "level": float(eq["level"]), "label": eq.get("type", "Liquidity"),
+                    "color": "#9333ea", "linestyle": "-"})
+            if sd.get("liquidity_sweep"):
+                sweep = sd["liquidity_sweep"]
+                chart_annotations.append({"idx": i, "level": float(sweep["level"]),
+                    "label": sweep.get("type", "Sweep"), "color": "#d97706", "linestyle": "--"})
             trades.append({
                 "stamp": sd["asof"], "outcome": outcome, "score": sd["score"],
                 "direction": direction, "entry": entry, "sl": sl, "tp": tps[0], "tps": tps,
                 "entry_idx": i + 1, "exit_idx": actual_exit_idx,
                 "exit_price": simulation["exit_price"], "r_multiple": simulation["r_multiple"],
-                "targets_hit": simulation["targets_hit"],
+                "targets_hit": simulation["targets_hit"], "target_touch_indices": simulation["target_touch_indices"],
                 "max_tp_reached": simulation["max_tp_reached"],
                 "exit_reason": simulation["exit_reason"],
-                "active_stop": simulation["active_stop"],
+                "active_stop": simulation["active_stop"], "break_even_idx": simulation["break_even_idx"],
                 "stop_moves": simulation["stop_moves"],
                 "remaining_fraction": simulation["remaining_fraction"],
+                "chart_annotations": chart_annotations,
                 "reasons": trade_reasons, "symbol": symbol, "digits": digits,
                 "trend": sd.get("trend", "نامشخص"), "mtf": sd.get("mtf", "نامشخص"),
                 "pd_zone": sd.get("pd_zone", "نامشخص"),
@@ -1324,9 +1359,11 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
                 side_stats[direction]["losses"] += 1
             else:
                 unresolved += 1
-                continue
             risk_cash = equity * float(risk_pct) / 100.0
-            equity += risk_cash * trade_r
+            trade_pnl = risk_cash * trade_r
+            trade["risk_cash"] = risk_cash
+            trade["pnl_usd"] = trade_pnl
+            equity += trade_pnl
             peak_equity = max(peak_equity, equity)
             dd_cash = peak_equity - equity
             dd_pct = (dd_cash / peak_equity * 100.0) if peak_equity > 0 else 0.0
@@ -1358,26 +1395,54 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
         def side_line(label, stats):
             n = stats["wins"] + stats["losses"]
             wr = stats["wins"] / n * 100.0 if n else 0.0
-            return f"{label}: {n} معامله | برد {stats['wins']} | باخت {stats['losses']} | Win Rate {wr:.1f}% | {stats['r']:+.1f}R"
-        tp_distribution = " | ".join(
+            return f"{label}: {n} معامله | {stats['wins']} برد / {stats['losses']} باخت | {wr:.1f}% | {stats['r']:+.2f}R"
+
+        tp_distribution = "   ".join(
             f"TP{k}: {sum(1 for t in executed_trades if t.get('max_tp_reached', 0) >= k)}"
             for k in range(1, 11)
         )
-        report = (f"🧪 گزارش بک‌تست {symbol} | {tf} | {months} ماه\n\n"
-                f"کندل‌های بررسی‌شده: {len(df)}\nمعاملات اجراشده: {len(executed_trades)} از {len(trades)} سیگنال\n"
-                f"معاملات بسته‌شده: {closed}\n✅ برد: {wins}\n❌ باخت: {losses}\n"
-                f"⏳ بدون نتیجه قطعی: {unresolved}\n"
-                f"📈 Win Rate معاملات بسته‌شده: {win_rate:.1f}%\n"
-                f"📐 بازده خالص: {total_r:+.2f}R\n"
-                f"🎯 تعداد معاملاتی که هر تارگت را لمس کردند:\n{tp_distribution}\n"
-                f"🚫 ورودهای حذف‌شده به‌علت گپ بیش از 0.25 ATR: {skipped_entry_gap}\n\n"
-                f"📊 تفکیک جهت معاملات\n{side_line('🟦 BUY', side_stats['BUY'])}\n{side_line('🟥 SELL', side_stats['SELL'])}\n\n"
-                f"💼 گزارش سرمایه (ریسک مرکب)\nسرمایه اولیه: ${initial_balance:,.2f}\n"
-                f"ریسک هر معامله: {risk_pct:g}%\nسرمایه نهایی تخمینی: ${equity:,.2f}\n"
-                f"سود/زیان خالص: ${equity-initial_balance:+,.2f} ({(equity/initial_balance-1)*100:+.2f}%)\n"
-                f"حداکثر افت سرمایه: ${max_dd_cash:,.2f} ({max_dd_pct:.2f}%)\n\n"
-                "⚠️ مدل خروج: در هر تارگت ۱۰٪ حجم بسته می‌شود؛ پس از TP2 استاپ حجم باقی‌مانده به نقطه ورود منتقل می‌شود؛ از TP3 به بعد استاپ روی آخرین TP لمس‌شده قرار می‌گیرد و با برگشت قیمت به آن سطح، کل حجم باقی‌مانده بسته می‌شود. تغییر استاپ از کندل بعدی فعال است. اگر تا ۲۰ کندل خروجی رخ ندهد، باقی‌مانده با قیمت بسته‌شدن کندل آخر ارزش‌گذاری می‌شود. اسپرد، کمیسیون، سوآپ و لغزش قیمت لحاظ نشده‌اند؛ نتیجه تخمینی است."
-                + risk_guard_note)
+        pnl_total = equity - initial_balance
+        pnl_sign = "+" if pnl_total >= 0 else ""
+        trade_lines = []
+        report_trades = executed_trades[-20:]
+        for number, trade in enumerate(report_trades, max(1, len(executed_trades) - len(report_trades) + 1)):
+            pnl = float(trade.get("pnl_usd", 0.0))
+            sign = "+" if pnl >= 0 else ""
+            result_label = "برد" if trade["outcome"] == "WIN" else ("باخت" if trade["outcome"] == "LOSS" else "سر به سر")
+            trade_lines.append(f"{number:02d}) {trade['direction']} | {result_label} | {trade.get('r_multiple', 0):+.2f}R | {sign}${pnl:,.2f} | TP{trade.get('max_tp_reached', 0)}")
+        trade_detail = "\n".join(trade_lines) if trade_lines else "هنوز معامله‌ای اجرا نشده است."
+        if len(executed_trades) > len(report_trades):
+            trade_detail = f"... {len(executed_trades) - len(report_trades)} معامله قدیمی‌تر در فهرست کامل نمودارها موجود است.\n" + trade_detail
+
+        report = (
+            f"📊 گزارش بک‌تست\n{symbol}  |  {tf}  |  {months} ماه\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"بازده خالص: {total_r:+.2f}R     |     Win Rate: {win_rate:.1f}%\n"
+            f"معاملات: {len(executed_trades)} اجراشده  |  {closed} بسته‌شده\n"
+            f"برد: {wins}     باخت: {losses}     بدون نتیجه: {unresolved}\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "💼 سرمایه و عملکرد مالی\n"
+            f"سرمایه اولیه: ${initial_balance:,.2f}\n"
+            f"سرمایه نهایی: ${equity:,.2f}\n"
+            f"سود/زیان خالص: {pnl_sign}${pnl_total:,.2f} ({(equity/initial_balance-1)*100:+.2f}%)\n"
+            f"ریسک هر معامله: {risk_pct:g}%\n"
+            f"حداکثر افت سرمایه: ${max_dd_cash:,.2f} ({max_dd_pct:.2f}%)\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "🎯 عملکرد تارگت‌ها\n"
+            f"{tp_distribution}\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "📈 تفکیک معاملات\n"
+            f"{side_line('BUY', side_stats['BUY'])}\n"
+            f"{side_line('SELL', side_stats['SELL'])}\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "💵 سود و زیان هر معامله\n"
+            f"{trade_detail}\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"کندل‌های بررسی‌شده: {len(df)} | سیگنال‌های معتبر: {len(trades)} | حذف به‌علت گپ: {skipped_entry_gap}\n"
+            "مدیریت خروج: در هر TP ده درصد حجم بسته می‌شود؛ بعد از TP2 استاپ به نقطه ورود منتقل و تا پایان ثابت می‌ماند. پس از TP2، با تأیید BOS/CHoCH مخالف، کل حجم باقی‌مانده بسته می‌شود. در نبود برگشت تأییدشده، استاپ BE یا محدودیت ۲۰ کندل اعمال می‌شود.\n"
+            "هزینه اسپرد، کمیسیون، سوآپ و لغزش قیمت لحاظ نشده‌اند؛ نتایج تخمینی‌اند."
+            + risk_guard_note
+        )
         # حداکثر ۲۰ معامله آخر در دو صفحه ۱۰تایی؛ عکس‌ها هنگام درخواست صفحه ساخته می‌شوند.
         chartable = list(reversed([t for t in executed_trades if t.get("exit_idx") is not None][-20:]))
         if chartable:
@@ -1466,8 +1531,11 @@ async def send_backtest_trade_page(message, context, page):
             f"TP{k}:{price:.{trade['digits']}f}" for k, price in enumerate(trade.get("tps", []), 1)
         )
         reasons_text = "\n".join(f"• {r}" for r in trade["reasons"][:4]) or "• دلیل ثبت‌شده‌ای موجود نیست"
+        pnl_usd = float(trade.get("pnl_usd", 0.0))
+        pnl_sign = "+" if pnl_usd >= 0 else ""
         caption = (f"📊 معامله شماره {trade_number} | {trade['symbol']} | {tf}\n"
                    f"جهت: {trade['direction']} | نتیجه: {result_fa} | بازده: {trade.get('r_multiple', 0):+.2f}R\n"
+                   f"سود/زیان: {pnl_sign}${pnl_usd:,.2f}\n"
                    f"ورود: {trade['entry']:.{trade['digits']}f} | SL: {trade['sl']:.{trade['digits']}f}\n"
                    f"بالاترین تارگت لمس‌شده: {reached}\n{targets_text}\n"
                    f"خروج: {trade.get('exit_reason', 'نامشخص')} | استاپ نهایی: {trade.get('active_stop', trade['sl']):.{trade['digits']}f}\n"
