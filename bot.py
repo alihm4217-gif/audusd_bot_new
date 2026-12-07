@@ -80,6 +80,10 @@ def init_db():
             user_id INTEGER NOT NULL, symbol TEXT NOT NULL, tf TEXT NOT NULL,
             signal_key TEXT NOT NULL, created_at TEXT NOT NULL,
             PRIMARY KEY(user_id, symbol, tf))""")
+        # Migration امن برای دیتابیس‌های قدیمی که ستون DXY را ندارند.
+        user_columns = {row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "dxy_filter" not in user_columns:
+            conn.execute("ALTER TABLE users ADD COLUMN dxy_filter INTEGER DEFAULT 0")
         conn.execute("UPDATE users SET scan_tf='15m' WHERE scan_tf NOT IN ('1m','5m','15m','30m','1h','4h','1d')")
 
 
@@ -842,6 +846,63 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
     }
 
 
+def fetch_dxy_context(signal=None):
+    """Fetch DXY trend for display-only risk context; never changes the trading signal."""
+    try:
+        url = "https://query1.finance.yahoo.com/v8/finance/chart/DX-Y.NYB"
+        response = requests.get(
+            url,
+            params={"range": "5d", "interval": "60m", "includePrePost": "false"},
+            headers={"User-Agent": "Mozilla/5.0"}, timeout=8,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        result = (payload.get("chart", {}).get("result") or [None])[0]
+        if not result:
+            raise ValueError("پاسخ منبع DXY خالی است")
+        quotes = result.get("indicators", {}).get("quote", [{}])[0]
+        closes = [float(x) for x in (quotes.get("close") or []) if x is not None and np.isfinite(float(x))]
+        if len(closes) < 12:
+            raise ValueError("تعداد داده‌های معتبر DXY کافی نیست")
+        series = pd.Series(closes, dtype="float64")
+        ema_fast = float(series.ewm(span=9, adjust=False).mean().iloc[-1])
+        ema_slow = float(series.ewm(span=21, adjust=False).mean().iloc[-1])
+        last = float(series.iloc[-1])
+        prior = float(series.iloc[-7])
+        change_pct = ((last / prior) - 1.0) * 100.0 if prior else 0.0
+        if ema_fast > ema_slow and last >= ema_fast:
+            trend = "BULLISH"
+            trend_fa = "صعودی؛ دلار در حال تقویت است"
+        elif ema_fast < ema_slow and last <= ema_fast:
+            trend = "BEARISH"
+            trend_fa = "نزولی؛ دلار در حال تضعیف است"
+        else:
+            trend = "NEUTRAL"
+            trend_fa = "خنثی یا بدون جهت روشن"
+
+        risk = "نامشخص"
+        risk_fa = "برای این وضعیت سیگنال، هشدار جهت‌دار صادر نمی‌شود"
+        if signal in ("BUY", "SELL") and trend in ("BULLISH", "BEARISH"):
+            # نمادهای این ربات (جفت‌ارزهای XXXUSD و طلا) معمولاً با DXY رابطه معکوس دارند؛
+            # این فقط هشدار زمینه‌ای است و هیچ‌گاه سیگنال یا امتیاز را تغییر نمی‌دهد.
+            opposing = (signal == "BUY" and trend == "BULLISH") or (signal == "SELL" and trend == "BEARISH")
+            risk = "HIGH" if opposing else "LOW"
+            if opposing:
+                risk_fa = f"هشدار: حرکت فعلی DXY می‌تواند برخلاف معامله {signal} فشار ایجاد کند؛ ورود ریسک بیشتری دارد"
+            else:
+                risk_fa = f"حرکت فعلی DXY با جهت {signal} هم‌راستاست؛ این فقط تأیید نسبی است، نه تضمین"
+        return {
+            "available": True, "trend": trend, "trend_fa": trend_fa,
+            "value": last, "change_pct": change_pct,
+            "risk": risk, "risk_fa": risk_fa,
+            "source": "Yahoo Finance chart data", "asof": datetime.now(timezone.utc).isoformat(),
+        }
+    except Exception as exc:
+        log.warning("DXY data unavailable: %s", exc)
+        return {"available": False, "trend": "UNAVAILABLE", "trend_fa": "داده معتبر DXY در دسترس نیست",
+                "risk": "UNKNOWN", "risk_fa": "وضعیت DXY قابل ارزیابی نیست؛ تحلیل اصلی بدون آن ادامه یافت"}
+
+
 def analyze_market(symbol="AUDUSD", interval="15m", strategy="COMBINED", user_id=0):
     try:
         if interval not in TIMEFRAMES:
@@ -854,6 +915,9 @@ def analyze_market(symbol="AUDUSD", interval="15m", strategy="COMBINED", user_id
         df = drop_incomplete_last_candle(df, interval)
         mtf = get_mtf_context(symbol)
         sd = analyze_dataframe(df, symbol, interval, strategy, settings, mtf, drop_last=False, price_override=live_price)
+        # DXY فقط در تحلیل زنده و فقط در صورت فعال بودن تنظیم کاربر خوانده می‌شود.
+        if int(settings.get("dxy_filter", 0) or 0) == 1:
+            sd["dxy"] = fetch_dxy_context(sd.get("signal"))
         sd["data_source"] = "Dukascopy history + Biquote live price"
         return df, sd, None
     except Exception as exc:
@@ -1415,31 +1479,37 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
             trade_detail = f"... {len(executed_trades) - len(report_trades)} معامله قدیمی‌تر در فهرست کامل نمودارها موجود است.\n" + trade_detail
 
         report = (
-            f"📊 گزارش بک‌تست\n{symbol}  |  {tf}  |  {months} ماه\n"
+            f"📊 خلاصه عملکرد بک‌تست | {symbol} | {tf} | {months} ماه\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            f"بازده خالص: {total_r:+.2f}R     |     Win Rate: {win_rate:.1f}%\n"
-            f"معاملات: {len(executed_trades)} اجراشده  |  {closed} بسته‌شده\n"
-            f"برد: {wins}     باخت: {losses}     بدون نتیجه: {unresolved}\n"
+            f"نتیجه: {'سودده' if pnl_total > 0 else ('زیان‌ده' if pnl_total < 0 else 'بدون تغییر')}\n"
+            f"سود/زیان خالص: {pnl_sign}${pnl_total:,.2f} ({(equity/initial_balance-1)*100:+.2f}%)\n"
+            f"Win Rate: {win_rate:.1f}% | بازده خالص: {total_r:+.2f}R\n"
+            f"معاملات اجراشده: {len(executed_trades)} | برد: {wins} | باخت: {losses} | بدون نتیجه: {unresolved}\n"
+            f"حداکثر افت سرمایه: {max_dd_pct:.2f}% (${max_dd_cash:,.2f})\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "💼 سرمایه و عملکرد مالی\n"
+            "📚 جزئیات کامل عملکرد\n"
+            "💼 سرمایه و مدیریت ریسک\n"
             f"سرمایه اولیه: ${initial_balance:,.2f}\n"
             f"سرمایه نهایی: ${equity:,.2f}\n"
-            f"سود/زیان خالص: {pnl_sign}${pnl_total:,.2f} ({(equity/initial_balance-1)*100:+.2f}%)\n"
             f"ریسک هر معامله: {risk_pct:g}%\n"
-            f"حداکثر افت سرمایه: ${max_dd_cash:,.2f} ({max_dd_pct:.2f}%)\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "🎯 عملکرد تارگت‌ها\n"
+            "🎯 توزیع تارگت‌ها (تعداد معاملات رسیده به هر سطح)\n"
             f"{tp_distribution}\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "📈 تفکیک معاملات\n"
+            "📈 تفکیک جهت معاملات\n"
             f"{side_line('BUY', side_stats['BUY'])}\n"
             f"{side_line('SELL', side_stats['SELL'])}\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "💵 سود و زیان هر معامله\n"
+            "💵 سود و زیان معاملات اخیر (حداکثر ۲۰ مورد)\n"
             f"{trade_detail}\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            f"کندل‌های بررسی‌شده: {len(df)} | سیگنال‌های معتبر: {len(trades)} | حذف به‌علت گپ: {skipped_entry_gap}\n"
-            "مدیریت خروج: در هر TP ده درصد حجم بسته می‌شود؛ بعد از TP2 استاپ به نقطه ورود منتقل و تا پایان ثابت می‌ماند. پس از TP2، با تأیید BOS/CHoCH مخالف، کل حجم باقی‌مانده بسته می‌شود. در نبود برگشت تأییدشده، استاپ BE یا محدودیت ۲۰ کندل اعمال می‌شود.\n"
+            "🧭 کیفیت داده و ارزیابی سیگنال‌ها\n"
+            f"کندل‌های بررسی‌شده: {len(df)} | سیگنال‌های معتبر: {len(trades)} | رد به‌علت گپ ورود: {skipped_entry_gap}\n"
+            f"کندل‌های دارای مومنتوم کافی: {candidate_bars} | بدون سیگنال: {rejected_wait}\n"
+            f"رد به‌علت نبود تاریخچه MTF: {skipped_mtf_unavailable} | MTF مختلط ردشده: {skipped_mtf_mixed} | تضاد 4H/1H: {skipped_mtf_conflict} | MTF مختلط پذیرفته‌شده: {allowed_mtf_mixed}\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "⚙️ قوانین مدیریت معامله\n"
+            "در هر تارگت ۱۰٪ حجم اولیه بسته می‌شود؛ پس از TP2 استاپ به نقطه ورود منتقل و تا پایان ثابت می‌ماند. پس از TP2، با تأیید BOS/CHoCH مخالف، کل حجم باقی‌مانده بسته می‌شود. در نبود برگشت تأییدشده، استاپ BE یا محدودیت ۲۰ کندل اعمال می‌شود.\n"
             "هزینه اسپرد، کمیسیون، سوآپ و لغزش قیمت لحاظ نشده‌اند؛ نتایج تخمینی‌اند."
             + risk_guard_note
         )
@@ -1458,11 +1528,12 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
 # Telegram message / menus
 # ============================================================
 def generate_message(sd):
-    """Legacy 10-point Telegram layout, backed by the current analysis engine."""
-    digits = sd.get("digits", 5)
+    """Professional, summary-first Telegram market report; preserves existing analysis fields."""
+    digits = int(sd.get("digits", 5))
     fmt = lambda value: f"{value:.{digits}f}" if value is not None else "---"
     entry, sl = sd.get("entry"), sd.get("sl")
-    score10 = min(10.0, max(0.0, float(sd.get("score", 0)) / 10.0))
+    score = float(sd.get("score", 0))
+    score10 = min(10.0, max(0.0, score / 10.0))
     signal = sd.get("signal", "WAIT")
     direction = "BUY" if signal == "BUY" else "SELL" if signal == "SELL" else None
     tps = [sd.get(f"tp{i}") for i in range(1, 11)]
@@ -1473,39 +1544,86 @@ def generate_message(sd):
                 tps[idx] = float(entry) + risk * multiple if direction == "BUY" else float(entry) - risk * multiple
     else:
         tps = [None] * 10
+
+    signal_fa = {"BUY": "خرید", "SELL": "فروش", "WAIT": "انتظار"}.get(signal, str(signal))
+    trend_fa = {"BULLISH": "صعودی", "BEARISH": "نزولی", "MIXED": "ترکیبی"}.get(sd.get("trend"), str(sd.get("trend", "نامشخص")))
+    mtf = sd.get("mtf", "UNAVAILABLE")
+    mtf_fa = {"BULLISH": "صعودی", "BEARISH": "نزولی", "MIXED": "مختلط", "CONFLICT": "تضاد 4H/1H", "UNAVAILABLE": "نامشخص"}.get(mtf, str(mtf))
     structure = sd.get("bos")
     structure_text = structure.get("type", "بدون شکست معتبر") if isinstance(structure, dict) else "بدون شکست معتبر"
-    pd_zone = sd.get("pd_zone", "نامشخص")
-    trend = sd.get("trend", "نامشخص")
-    mtf = sd.get("mtf", "UNAVAILABLE")
-    mtf_fa = {"BULLISH": "BULLISH", "BEARISH": "BEARISH", "MIXED": "MIXED", "CONFLICT": "تضاد روند 4H/1H", "UNAVAILABLE": "نامشخص"}.get(mtf, str(mtf))
-    lines = [f"🏛 **تحلیل {sd.get('symbol', '?')} | {sd.get('tf', '?')}**",
-             f"⚙️ **استراتژی:** {sd.get('strategy', '?')}",
-             "━━━━━━━━━━━━━━━━━━━━━━",
-             f"💵 قیمت فعلی: `{fmt(sd.get('current_price', entry if entry is not None else 0))}`" if sd.get('current_price') is not None else f"💵 زمان کندل بسته‌شده: `{sd.get('asof', 'نامشخص')}`",
-             f"📈 روند {sd.get('tf', '?')}: {trend}",
-             f"🧭 روند 4h (MTF): {mtf_fa}",
-             f"🔹 ساختار: {structure_text}",
-             f"⚖️ ناحیه: {pd_zone}", "",
-             f"🧠 **امتیاز کیفیت ستاپ:** `{float(sd.get('score', 0)):.0f} / 100`  |  `{score10:.1f} / 10`",
-             "📋 **دلایل ورود:**"]
-    lines.extend([f"  ✅ {reason}" for reason in sd.get("reasons", [])] or ["  • شواهد کافی وجود ندارد"])
+    pd_zone = {"DISCOUNT": "Discount", "PREMIUM": "Premium"}.get(sd.get("pd_zone"), str(sd.get("pd_zone", "نامشخص")))
+    price = sd.get("current_price")
+
+    lines = [
+        f"📊 خلاصه تحلیل بازار | {sd.get('symbol', '?')} | {sd.get('tf', '?')}",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"نتیجه فعلی: {signal_fa} ({signal})",
+        f"کیفیت ستاپ: {score10:.1f}/10  |  {score:.0f}/100",
+        f"روند: {trend_fa}  |  ساختار: {structure_text}",
+        f"MTF (4H/1H): {mtf_fa}  |  ناحیه قیمت: {pd_zone}",
+    ]
+    if price is not None:
+        lines.append(f"قیمت فعلی: {fmt(float(price))}")
+    if direction and entry is not None and sl is not None:
+        lines += [f"سطح ورود: {fmt(entry)}  |  حد ضرر: {fmt(sl)}", f"تارگت‌ها: TP1 {fmt(tps[0])} | TP2 {fmt(tps[1])} | TP3 {fmt(tps[2])}"]
+    else:
+        lines.append("وضعیت ورود: هنوز شرایط کامل ورود فراهم نشده است")
+
+    dxy = sd.get("dxy")
+    if dxy:
+        lines += ["━━━━━━━━━━━━━━━━━━━━━━", "💵 شاخص دلار DXY"]
+        if dxy.get("available"):
+            change = float(dxy.get("change_pct", 0.0))
+            lines.append(f"جهت: {dxy.get('trend_fa', 'نامشخص')} | مقدار: {float(dxy.get('value', 0)):.3f} | تغییر اخیر: {change:+.2f}%")
+            if dxy.get("risk") == "HIGH":
+                lines.append("⚠️ هشدار ریسک بالا: " + dxy.get("risk_fa", ""))
+            elif dxy.get("risk") == "LOW":
+                lines.append("ℹ️ تأیید نسبی: " + dxy.get("risk_fa", ""))
+            else:
+                lines.append("وضعیت: " + dxy.get("risk_fa", "نامشخص"))
+        else:
+            lines.append("⚠️ " + dxy.get("trend_fa", "داده DXY در دسترس نیست"))
+            lines.append(dxy.get("risk_fa", "تحلیل اصلی بدون DXY ادامه یافته است"))
+        lines.append("یادآوری: DXY فقط هشدار زمینه‌ای است و سیگنال را تغییر نمی‌دهد.")
+
+    lines += ["━━━━━━━━━━━━━━━━━━━━━━", "🔎 جزئیات تحلیل"]
+    lines.append(f"استراتژی: {sd.get('strategy', '?')} | تایم کندل: {sd.get('asof', 'نامشخص')}")
+    lines.append(f"روند تایم‌فریم: {trend_fa} | روند چندتایم‌فریمی: {mtf_fa}")
+    lines.append(f"ساختار بازار: {structure_text} | ناحیه Premium/Discount: {pd_zone}")
+    lines.append("دلایل و شواهد امتیازدهی:")
+    lines.extend([f"• {reason}" for reason in sd.get("reasons", [])] or ["• شواهد کافی وجود ندارد"])
     sweep = sd.get("liquidity_sweep")
     if sweep:
-        lines.append(f"  ✅ Sweep نقدینگی: {sweep.get('type', 'تأییدشده')}")
+        lines.append(f"• Sweep نقدینگی: {sweep.get('type', 'تأییدشده')}")
     ob_fresh = sum(1 for z in sd.get("obs", []) if z.get("status") == "Fresh")
     ob_touched = sum(1 for z in sd.get("obs", []) if z.get("status") == "Touched")
     fvg_fresh = sum(1 for z in sd.get("fvgs", []) if z.get("status") == "Fresh")
-    lines.append(f"  • OB تازه: {ob_fresh} | OB برخورد و برگشت: {ob_touched} | FVG تازه: {fvg_fresh}")
-    lines += ["━━━━━━━━━━━━━━━━━━━━━━", f"🚦 **سیگنال:** {signal}"]
-    if entry is not None and sl is not None:
-        lines += [f"📍 Entry: `{fmt(entry)}`", f"🛑 SL: `{fmt(sl)}`",
-                  f"🎯 TP1: `{fmt(tps[0])}` | TP2: `{fmt(tps[1])}` | TP3: `{fmt(tps[2])}`",
-                  f"🎯 TP4: `{fmt(tps[3])}` | TP5: `{fmt(tps[4])}` | TP6: `{fmt(tps[5])}`",
-                  f"🎯 TP7: `{fmt(tps[6])}` | TP8: `{fmt(tps[7])}` | TP9: `{fmt(tps[8])}`",
-                  f"🎯 TP10: `{fmt(tps[9])}`"]
-    # خروجی به‌صورت متن ساده ارسال می‌شود؛ نشانه‌های Markdown نباید به‌صورت خام دیده شوند.
-    return "\n".join(lines).replace("**", "").replace("`", "")
+    lines.append(f"زون‌ها: OB تازه {ob_fresh} | OB برخوردکرده {ob_touched} | FVG تازه {fvg_fresh}")
+    if direction and entry is not None and sl is not None:
+        lines += ["━━━━━━━━━━━━━━━━━━━━━━", "🎯 سطوح کامل مدیریت معامله"]
+        for i in range(0, 10, 2):
+            lines.append(f"TP{i+1}: {fmt(tps[i])}  |  TP{i+2}: {fmt(tps[i+1])}")
+    lines.append("━━━━━━━━━━━━━━━━━━━━━━")
+    lines.append("این گزارش تحلیل احتمالاتی است؛ پیش از تصمیم معاملاتی، شرایط و ریسک را بررسی کنید.")
+    return "\n".join(lines)
+
+
+def split_telegram_text(text, limit=3800):
+    """Split long reports on line boundaries below Telegram's message limit."""
+    chunks, current = [], ""
+    for line in str(text).splitlines():
+        candidate = line if not current else current + "\n" + line
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+        while len(current) > limit:
+            chunks.append(current[:limit])
+            current = current[limit:]
+    if current:
+        chunks.append(current)
+    return chunks or [""]
 
 
 async def send_backtest_trade_page(message, context, page):
@@ -1560,12 +1678,15 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def show_settings(query, user_id):
     st = get_user_settings(user_id)
-    text = (f"⚙️ تنظیمات\n\nاسکنر: {'روشن' if st['auto_scan'] else 'خاموش'}\n"
+    text = (f"⚙️ تنظیمات کاربر\n\nاسکنر: {'روشن' if st['auto_scan'] else 'خاموش'}\n"
             f"بازه اسکن: {st['scan_interval']} دقیقه\nتایم‌فریم اسکن: {st['scan_tf']}\n"
-            f"ضریب ATR حد ضرر: {st['atr_mult']}\n")
+            f"ضریب ATR حد ضرر: {st['atr_mult']}\n"
+            f"هشدار شاخص دلار DXY: {'روشن' if st['dxy_filter'] else 'خاموش'}\n"
+            "DXY فقط هشدار زمینه‌ای در تحلیل بازار است و منطق ورود/بک‌تست را تغییر نمی‌دهد.")
     kb = [[InlineKeyboardButton(f"اسکنر {'خاموش' if st['auto_scan'] else 'روشن'}", callback_data="tog_scan")],
           [InlineKeyboardButton("بازه اسکن", callback_data="set_int"), InlineKeyboardButton("تایم‌فریم اسکن", callback_data="set_tf")],
           [InlineKeyboardButton("ضریب ATR", callback_data="set_atr")],
+          [InlineKeyboardButton(f"DXY {'خاموش' if st['dxy_filter'] else 'روشن'}", callback_data="tog_dxy")],
           [InlineKeyboardButton("بازگشت", callback_data="menu_main")]]
     await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb))
 
@@ -1707,6 +1828,8 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_settings(q, uid)
     elif data == "tog_scan":
         st = get_user_settings(uid); update_user_setting(uid, "auto_scan", 0 if st["auto_scan"] else 1); await show_settings(q, uid)
+    elif data == "tog_dxy":
+        st = get_user_settings(uid); update_user_setting(uid, "dxy_filter", 0 if st["dxy_filter"] else 1); await show_settings(q, uid)
     elif data == "set_int":
         kb = [[InlineKeyboardButton("15 دقیقه", callback_data="int_15"), InlineKeyboardButton("30 دقیقه", callback_data="int_30"), InlineKeyboardButton("60 دقیقه", callback_data="int_60")], [InlineKeyboardButton("بازگشت", callback_data="menu_settings")]]
         await q.edit_message_text("بازه اسکن:", reply_markup=InlineKeyboardMarkup(kb))
@@ -1802,7 +1925,8 @@ async def auto_scanner_job(context: ContextTypes.DEFAULT_TYPE):
         for symbol in SYMBOLS:
             try:
                 _, sd, err = await asyncio.to_thread(analyze_market, symbol, tf, "COMBINED", uid)
-                if err or not sd or sd["signal"] not in ("BUY", "SELL") or sd["entry"] is None:
+                if (err or not sd or sd["signal"] not in ("BUY", "SELL")
+                        or sd["entry"] is None or float(sd.get("score", 0)) < 80):
                     continue
                 key = f"{sd['signal']}|{sd['asof']}|{sd['entry']:.8f}"
                 with db_connect() as conn:
@@ -1810,7 +1934,7 @@ async def auto_scanner_job(context: ContextTypes.DEFAULT_TYPE):
                     if prev and prev[0] == key:
                         continue
                     conn.execute("INSERT INTO scan_state(user_id,symbol,tf,signal_key,created_at) VALUES(?,?,?,?,?) ON CONFLICT(user_id,symbol,tf) DO UPDATE SET signal_key=excluded.signal_key,created_at=excluded.created_at", (uid, symbol, tf, key, now.isoformat()))
-                await context.bot.send_message(chat_id=uid, text="🚨 سیگنال جدید\n\n" + generate_message(sd))
+                await context.bot.send_message(chat_id=uid, text="🚨 فرصت معاملاتی با امتیاز بالا (حداقل ۸ از ۱۰)\n\n" + generate_message(sd))
             except Exception:
                 log.exception("Auto scan error for %s", symbol)
 
@@ -1904,7 +2028,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     if len(bt_trades) > 10:
                         buttons.append([InlineKeyboardButton("صفحه بعدی: معاملات ۱۱ تا ۲۰", callback_data="btpage_1")])
                     buttons.append([InlineKeyboardButton("بازگشت به بک‌تست", callback_data="menu_backtest")])
-                    await update.message.reply_text(report_text, reply_markup=InlineKeyboardMarkup(buttons))
+                    report_chunks = split_telegram_text(report_text)
+                    for chunk_index, chunk in enumerate(report_chunks):
+                        markup = InlineKeyboardMarkup(buttons) if chunk_index == len(report_chunks) - 1 else None
+                        await update.message.reply_text(chunk, reply_markup=markup)
                     if bt_trades:
                         await send_backtest_trade_page(update.message, context, 0)
                 else:
