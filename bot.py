@@ -805,18 +805,20 @@ def analyze_dataframe(df, symbol, interval, strategy, settings, mtf="UNAVAILABLE
         if direction and trend != direction:
             reasons.append("روند تایم‌فریم با جهت ساختار هم‌سو نیست")
         if not zone_confirmation:
-            if strategy in ("SMC", "PROP") and aligned_obs:
-                reasons.append("ورود منتفی شد: قیمت هنوز از OB با کندل تأییدی برنگشته است")
-            elif strategy == "ICT" and aligned_fvgs:
-                reasons.append("ورود منتفی شد: برگشت تأییدی از FVG همراه Sweep وجود ندارد")
-            if strategy == "ICT":
-                reasons.append("FVG هم‌جهت یا Sweep معتبر وجود ندارد")
-            elif strategy == "SMC":
-                reasons.append("OB هم‌جهت معتبر وجود ندارد")
-            elif strategy == "PROP":
-                reasons.append("نه OB و نه FVG هم‌جهت معتبر پیدا نشد")
+            if strategy in ("SMC", "PROP"):
+                if aligned_obs:
+                    reasons.append("ورود مسدود شد: زون OB هم‌جهت وجود دارد، اما برگشت تأییدی از آن ثبت نشده است")
+                else:
+                    reasons.append("ورود مسدود شد: برای این استراتژی OB هم‌جهت معتبر وجود ندارد؛ FVG به‌تنهایی مجوز ورود نیست")
+            elif strategy == "ICT":
+                if aligned_fvgs and not sweep_aligned:
+                    reasons.append("ورود مسدود شد: برگشت تأییدی از FVG همراه با Sweep هم‌جهت وجود ندارد")
+                elif aligned_fvgs:
+                    reasons.append("ورود مسدود شد: برگشت تأییدی از FVG ثبت نشده است")
+                else:
+                    reasons.append("ورود مسدود شد: FVG هم‌جهت معتبر وجود ندارد")
             else:
-                reasons.append("OB یا FVG معتبر هم‌جهت برای تأیید ورود وجود ندارد")
+                reasons.append("ورود مسدود شد: برگشت تأییدی از OB یا FVG هم‌جهت ثبت نشده است")
         if not momentum_confirmed:
             reasons.append(f"قدرت کندل برای ورود کافی نیست (حداقل {momentum_floor:.1f} ATR)")
         if not mtf_acceptable:
@@ -1478,38 +1480,49 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
         if len(executed_trades) > len(report_trades):
             trade_detail = f"... {len(executed_trades) - len(report_trades)} معامله قدیمی‌تر در فهرست کامل نمودارها موجود است.\n" + trade_detail
 
+        tp_rows = []
+        for row_start in (1, 5, 9):
+            row_end = min(row_start + 3, 10)
+            tp_rows.append("  |  ".join(
+                f"TP{k}: {sum(1 for t in executed_trades if t.get('max_tp_reached', 0) >= k)}"
+                for k in range(row_start, row_end + 1)
+            ))
         report = (
-            f"📊 خلاصه عملکرد بک‌تست | {symbol} | {tf} | {months} ماه\n"
+            f"📊 گزارش بک‌تست | {symbol} | {tf} | {months} ماه\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            f"نتیجه: {'سودده' if pnl_total > 0 else ('زیان‌ده' if pnl_total < 0 else 'بدون تغییر')}\n"
-            f"سود/زیان خالص: {pnl_sign}${pnl_total:,.2f} ({(equity/initial_balance-1)*100:+.2f}%)\n"
-            f"Win Rate: {win_rate:.1f}% | بازده خالص: {total_r:+.2f}R\n"
-            f"معاملات اجراشده: {len(executed_trades)} | برد: {wins} | باخت: {losses} | بدون نتیجه: {unresolved}\n"
-            f"حداکثر افت سرمایه: {max_dd_pct:.2f}% (${max_dd_cash:,.2f})\n"
+            "🏁 ۱) نتیجه کلی\n"
+            f"وضعیت: {'سودده' if pnl_total > 0 else ('زیان‌ده' if pnl_total < 0 else 'بدون تغییر')}\n"
+            f"سود/زیان خالص: {pnl_sign}${pnl_total:,.2f}  ({(equity/initial_balance-1)*100:+.2f}٪)\n"
+            f"بازده خالص: {total_r:+.2f}R\n"
+            f"Win Rate: {win_rate:.1f}٪\n"
+            f"معاملات: {len(executed_trades)}  |  برد: {wins}  |  باخت: {losses}  |  بدون نتیجه: {unresolved}\n"
+            f"حداکثر افت سرمایه: {max_dd_pct:.2f}٪  (${max_dd_cash:,.2f})\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "📚 جزئیات کامل عملکرد\n"
-            "💼 سرمایه و مدیریت ریسک\n"
+            "💼 ۲) سرمایه و مدیریت ریسک\n"
             f"سرمایه اولیه: ${initial_balance:,.2f}\n"
             f"سرمایه نهایی: ${equity:,.2f}\n"
-            f"ریسک هر معامله: {risk_pct:g}%\n"
+            f"ریسک هر معامله: {risk_pct:g}٪\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "🎯 توزیع تارگت‌ها (تعداد معاملات رسیده به هر سطح)\n"
-            f"{tp_distribution}\n"
+            "🎯 ۳) عملکرد تارگت‌ها\n"
+            "تعداد معاملات رسیده به هر سطح (تجمعی):\n"
+            + "\n".join(tp_rows) + "\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "📈 تفکیک جهت معاملات\n"
+            "📈 ۴) تفکیک معاملات بر اساس جهت\n"
             f"{side_line('BUY', side_stats['BUY'])}\n"
             f"{side_line('SELL', side_stats['SELL'])}\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "💵 سود و زیان معاملات اخیر (حداکثر ۲۰ مورد)\n"
+            "💵 ۵) سود و زیان معاملات اخیر (حداکثر ۲۰ مورد)\n"
             f"{trade_detail}\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "🧭 کیفیت داده و ارزیابی سیگنال‌ها\n"
-            f"کندل‌های بررسی‌شده: {len(df)} | سیگنال‌های معتبر: {len(trades)} | رد به‌علت گپ ورود: {skipped_entry_gap}\n"
-            f"کندل‌های دارای مومنتوم کافی: {candidate_bars} | بدون سیگنال: {rejected_wait}\n"
-            f"رد به‌علت نبود تاریخچه MTF: {skipped_mtf_unavailable} | MTF مختلط ردشده: {skipped_mtf_mixed} | تضاد 4H/1H: {skipped_mtf_conflict} | MTF مختلط پذیرفته‌شده: {allowed_mtf_mixed}\n"
+            "🧭 ۶) کیفیت داده و ارزیابی سیگنال‌ها\n"
+            f"کندل‌های بررسی‌شده: {len(df)}\n"
+            f"سیگنال‌های معتبر: {len(trades)}  |  رد به‌علت گپ ورود: {skipped_entry_gap}\n"
+            f"کندل‌های دارای مومنتوم کافی: {candidate_bars}  |  بدون سیگنال: {rejected_wait}\n"
+            f"نبود تاریخچه MTF: {skipped_mtf_unavailable}  |  MTF مختلط ردشده: {skipped_mtf_mixed}\n"
+            f"تضاد 4H/1H: {skipped_mtf_conflict}  |  MTF مختلط پذیرفته‌شده: {allowed_mtf_mixed}\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "⚙️ قوانین مدیریت معامله\n"
-            "در هر تارگت ۱۰٪ حجم اولیه بسته می‌شود؛ پس از TP2 استاپ به نقطه ورود منتقل و تا پایان ثابت می‌ماند. پس از TP2، با تأیید BOS/CHoCH مخالف، کل حجم باقی‌مانده بسته می‌شود. در نبود برگشت تأییدشده، استاپ BE یا محدودیت ۲۰ کندل اعمال می‌شود.\n"
+            "⚙️ ۷) قوانین مدیریت معامله\n"
+            "در هر تارگت ۱۰٪ حجم اولیه بسته می‌شود. پس از TP2 استاپ به نقطه ورود منتقل می‌شود و تا پایان همان‌جا می‌ماند. پس از TP2، با تأیید BOS/CHoCH مخالف، کل حجم باقی‌مانده بسته می‌شود. در نبود برگشت تأییدشده، استاپ BE یا محدودیت ۲۰ کندل اعمال می‌شود.\n"
             "هزینه اسپرد، کمیسیون، سوآپ و لغزش قیمت لحاظ نشده‌اند؛ نتایج تخمینی‌اند."
             + risk_guard_note
         )
@@ -1528,14 +1541,16 @@ def run_backtest(symbol, tf, months, strategy, user_id, initial_balance=10000.0,
 # Telegram message / menus
 # ============================================================
 def generate_message(sd):
-    """Professional, summary-first Telegram market report; preserves existing analysis fields."""
+    """Professional, summary-first Telegram market report; preserves analysis data."""
     digits = int(sd.get("digits", 5))
-    fmt = lambda value: f"{value:.{digits}f}" if value is not None else "---"
+    def fmt(value):
+        return f"{float(value):.{digits}f}" if value is not None else "---"
+
     entry, sl = sd.get("entry"), sd.get("sl")
     score = float(sd.get("score", 0))
     score10 = min(10.0, max(0.0, score / 10.0))
     signal = sd.get("signal", "WAIT")
-    direction = "BUY" if signal == "BUY" else "SELL" if signal == "SELL" else None
+    direction = signal if signal in ("BUY", "SELL") else None
     tps = [sd.get(f"tp{i}") for i in range(1, 11)]
     if entry is not None and sl is not None and direction:
         risk = abs(float(entry) - float(sl))
@@ -1555,56 +1570,69 @@ def generate_message(sd):
     price = sd.get("current_price")
 
     lines = [
-        f"📊 خلاصه تحلیل بازار | {sd.get('symbol', '?')} | {sd.get('tf', '?')}",
+        f"📊 تحلیل بازار | {sd.get('symbol', '?')} | {sd.get('tf', '?')}",
         "━━━━━━━━━━━━━━━━━━━━━━",
-        f"نتیجه فعلی: {signal_fa} ({signal})",
+        "🏁 ۱) خلاصه تصمیم",
+        f"نتیجه: {signal_fa} ({signal})",
         f"کیفیت ستاپ: {score10:.1f}/10  |  {score:.0f}/100",
         f"روند: {trend_fa}  |  ساختار: {structure_text}",
-        f"MTF (4H/1H): {mtf_fa}  |  ناحیه قیمت: {pd_zone}",
+        f"MTF (4H/1H): {mtf_fa}  |  ناحیه: {pd_zone}",
     ]
     if price is not None:
-        lines.append(f"قیمت فعلی: {fmt(float(price))}")
+        lines.append(f"قیمت فعلی: {fmt(price)}")
     if direction and entry is not None and sl is not None:
-        lines += [f"سطح ورود: {fmt(entry)}  |  حد ضرر: {fmt(sl)}", f"تارگت‌ها: TP1 {fmt(tps[0])} | TP2 {fmt(tps[1])} | TP3 {fmt(tps[2])}"]
+        lines += [f"ورود: {fmt(entry)}  |  حد ضرر: {fmt(sl)}",
+                  f"تارگت‌های نزدیک: TP1 {fmt(tps[0])}  |  TP2 {fmt(tps[1])}  |  TP3 {fmt(tps[2])}"]
     else:
-        lines.append("وضعیت ورود: هنوز شرایط کامل ورود فراهم نشده است")
+        lines.append("وضعیت ورود: شرایط کامل ورود فراهم نشده است؛ فعلاً معامله‌ای پیشنهاد نمی‌شود.")
 
     dxy = sd.get("dxy")
     if dxy:
-        lines += ["━━━━━━━━━━━━━━━━━━━━━━", "💵 شاخص دلار DXY"]
+        lines += ["━━━━━━━━━━━━━━━━━━━━━━", "💵 ۲) شاخص دلار DXY"]
         if dxy.get("available"):
             change = float(dxy.get("change_pct", 0.0))
-            lines.append(f"جهت: {dxy.get('trend_fa', 'نامشخص')} | مقدار: {float(dxy.get('value', 0)):.3f} | تغییر اخیر: {change:+.2f}%")
-            if dxy.get("risk") == "HIGH":
-                lines.append("⚠️ هشدار ریسک بالا: " + dxy.get("risk_fa", ""))
-            elif dxy.get("risk") == "LOW":
+            lines.append(f"جهت: {dxy.get('trend_fa', 'نامشخص')}  |  مقدار: {float(dxy.get('value', 0)):.3f}  |  تغییر: {change:+.2f}%")
+            risk = dxy.get("risk")
+            if risk == "HIGH":
+                lines.append("⚠️ هشدار ریسک: " + dxy.get("risk_fa", ""))
+            elif risk == "LOW":
                 lines.append("ℹ️ تأیید نسبی: " + dxy.get("risk_fa", ""))
             else:
-                lines.append("وضعیت: " + dxy.get("risk_fa", "نامشخص"))
+                lines.append("ارزیابی: " + dxy.get("risk_fa", "نامشخص"))
         else:
-            lines.append("⚠️ " + dxy.get("trend_fa", "داده DXY در دسترس نیست"))
-            lines.append(dxy.get("risk_fa", "تحلیل اصلی بدون DXY ادامه یافته است"))
-        lines.append("یادآوری: DXY فقط هشدار زمینه‌ای است و سیگنال را تغییر نمی‌دهد.")
+            lines.append("⚠️ داده DXY در دسترس نیست؛ تحلیل اصلی بدون آن ادامه یافته است.")
+        lines.append("DXY فقط هشدار زمینه‌ای است و سیگنال را به‌تنهایی تغییر نمی‌دهد.")
 
-    lines += ["━━━━━━━━━━━━━━━━━━━━━━", "🔎 جزئیات تحلیل"]
-    lines.append(f"استراتژی: {sd.get('strategy', '?')} | تایم کندل: {sd.get('asof', 'نامشخص')}")
-    lines.append(f"روند تایم‌فریم: {trend_fa} | روند چندتایم‌فریمی: {mtf_fa}")
-    lines.append(f"ساختار بازار: {structure_text} | ناحیه Premium/Discount: {pd_zone}")
-    lines.append("دلایل و شواهد امتیازدهی:")
-    lines.extend([f"• {reason}" for reason in sd.get("reasons", [])] or ["• شواهد کافی وجود ندارد"])
+    lines += ["━━━━━━━━━━━━━━━━━━━━━━", "🔎 ۳) شواهد و جزئیات تحلیل"]
+    lines.append(f"استراتژی: {sd.get('strategy', '?')}  |  زمان کندل: {sd.get('asof', 'نامشخص')}")
+    lines.append(f"روند تایم‌فریم: {trend_fa}  |  روند چندتایم‌فریمی: {mtf_fa}")
+    lines.append(f"ساختار بازار: {structure_text}  |  Premium/Discount: {pd_zone}")
+    reasons = list(sd.get("reasons", []))
+    if reasons:
+        positive = [r for r in reasons if not any(k in r for k in ("مسدود", "منتفی", "کافی نیست", "نرسید", "نداده", "ندارد", "نیست", "خلاف", "وجود ندارد", "فاصله گرفته", "تضاد", "اما"))]
+        negative = [r for r in reasons if r not in positive]
+        if positive:
+            lines.append("شواهد مثبت:")
+            lines.extend(f"  • {r}" for r in positive)
+        if negative:
+            lines.append("محدودیت‌ها و دلایل عدم ورود:")
+            lines.extend(f"  • {r}" for r in negative)
+    else:
+        lines.append("شواهد امتیازدهی: اطلاعاتی ثبت نشده است.")
+
     sweep = sd.get("liquidity_sweep")
     if sweep:
-        lines.append(f"• Sweep نقدینگی: {sweep.get('type', 'تأییدشده')}")
+        lines.append(f"Sweep نقدینگی: {sweep.get('type', 'تأییدشده')}")
     ob_fresh = sum(1 for z in sd.get("obs", []) if z.get("status") == "Fresh")
     ob_touched = sum(1 for z in sd.get("obs", []) if z.get("status") == "Touched")
     fvg_fresh = sum(1 for z in sd.get("fvgs", []) if z.get("status") == "Fresh")
-    lines.append(f"زون‌ها: OB تازه {ob_fresh} | OB برخوردکرده {ob_touched} | FVG تازه {fvg_fresh}")
+    lines.append(f"زون‌ها: OB تازه {ob_fresh}  |  OB برخوردکرده {ob_touched}  |  FVG تازه {fvg_fresh}")
+
     if direction and entry is not None and sl is not None:
-        lines += ["━━━━━━━━━━━━━━━━━━━━━━", "🎯 سطوح کامل مدیریت معامله"]
+        lines += ["━━━━━━━━━━━━━━━━━━━━━━", "🎯 ۴) سطوح کامل مدیریت معامله"]
         for i in range(0, 10, 2):
             lines.append(f"TP{i+1}: {fmt(tps[i])}  |  TP{i+2}: {fmt(tps[i+1])}")
-    lines.append("━━━━━━━━━━━━━━━━━━━━━━")
-    lines.append("این گزارش تحلیل احتمالاتی است؛ پیش از تصمیم معاملاتی، شرایط و ریسک را بررسی کنید.")
+    lines += ["━━━━━━━━━━━━━━━━━━━━━━", "این گزارش احتمالاتی است؛ پیش از هر تصمیم معاملاتی، شرایط بازار و ریسک را بررسی کنید."]
     return "\n".join(lines)
 
 
